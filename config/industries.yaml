@@ -1,0 +1,7 @@
+# Case-insensitive match on company + description. Empty include = all industries.
+include: []
+exclude: []
+# Optional per-industry criteria, for example:
+#   overrides:
+#     fintech: {keywords: [fintech, payments], filters: {min_score_to_tailor: 75}}
+overrides: {}

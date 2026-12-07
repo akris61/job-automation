@@ -1,0 +1,96 @@
+# Your answers to common application questions. Copy this file to config/applicant.yaml (gitignored) and edit it.
+# Name, email, phone, address and links come from ApplyPilot's profile.json (applypilot init).
+# A question with no saved answer here is never guessed: the job is parked for you.
+
+resume_filename: Jane_Doe_Resume.pdf      # the name employers see on your uploaded resume
+state: Illinois                           # full state name
+city_search: Springfield                  # typed into city/location autocomplete fields
+city_option: "Springfield, Illinois"      # the autocomplete option to pick
+resume_employers: [example labs, initech] # lower case; "have you worked here?" is left to you for these
+
+answers:                                  # yes/no and short facts
+  sponsorship: "No"
+  authorized: "Yes"
+  citizen: "Yes"
+  over_18: "Yes"
+  felony: "No"
+  us_person: "Yes"
+  in_us: "Yes"
+  grad_confirm: "Yes"
+  immigration_case: "No"
+  deemed_export: "No"
+  background_check: "Yes"
+  drug_test: "Yes"
+  worked_here: "No"
+  relocate: "Yes"
+  onsite: "Yes"
+  clearance_held: "No"
+  clearance_willing: "Yes"
+  non_compete: "No"
+  federal_employee: "No"
+  future_opps: "Yes"
+  relatives_here: "No"
+  client_conflict: "No"
+  location_pref: Any Location
+  start_date: "After graduation, May 2027"
+  salary: "$85,000 - $100,000"
+  school: University of Illinois Urbana-Champaign
+  degree: Bachelor's
+  major: Computer Science
+  gpa: "3.80"
+  graduation: May 2027
+  source: Online job board
+  recent_employer: Example Labs
+  recent_title: Software Engineering Intern
+  current_company: University of Illinois Urbana-Champaign (student)
+  current_title: Student
+  start_year: "2027"
+
+# Education rows on Greenhouse forms: [field, value typed, regex for the option to pick (null = plain text)]
+education:
+  - [school, University of Illinois, "Illinois.{0,12}Urbana"]
+  - [degree, Bachelor, "^\\s*Bachelor'?s?( Degree)?( of Science)?\\s*$"]
+  - [discipline, Computer Science, "^\\s*Computer Science\\s*$"]
+  - [start-month, August, "^\\s*August"]
+  - [start-year, "2023", null]
+  - [end-month, May, "^\\s*May"]
+  - [end-year, "2027", null]
+start_date_picker: [6, 2027, 1]           # month, year, day for Workday start-date pickers
+
+# Optional: internship runs (bridge/interns.py) for someone starting a master's after the bachelor's.
+internships:
+  resume: resumes/internship/base.pdf
+  masters: "M.S. in Computer Science, expected May 2028"
+  bachelors_summary: "B.S. in Computer Science, expected May 2027"
+  bachelors_end: [2027, 5]                # year, month
+  masters_end: [2028, 5]
+  summer: Summer 2027
+  education:                              # the master's row; the bachelor's row comes from `education` above
+    - [school, University of Illinois, "Illinois.{0,12}Urbana"]
+    - [degree, Master, "^\\s*Master'?s?( Degree)?( of Science)?\\s*$"]
+    - [discipline, Computer Science, "^\\s*Computer Science\\s*$"]
+    - [start-month, August, "^\\s*August"]
+    - [start-year, "2027", null]
+    - [end-month, May, "^\\s*May"]
+    - [end-year, "2028", null]
+
+# Which dropdown option to pick for each answer (regex on lower-cased option text, first single match wins).
+# pronouns, race, veteran and disability are only answered if you list them here.
+option_patterns:
+  school: ["university of illinois.{0,12}urbana"]
+  degree: ["^bachelor"]
+  major: ["^computer science$", "^(?!.*\\bnon computer).*\\bcomputer science\\b"]
+  start_date: ["^july 2027$", "^q2 2027\\b", "^more than 60 days\\b", "^(?:after )?may 2027"]
+  state: ["^illinois$", "^il$"]
+  graduation: ["^(may|spring) 2027$", "^may june 2027$", "^may2027$", "^2027$", "(may|spring) 2027", "(jan\\w*|spring) (2027 )?(to |through )?(may|june?) 2027"]
+  # pronouns: ["^she her( hers)?$"]
+  # veteran: ["not a (protected )?veteran"]
+  # disability: ["^no i (do not|don t) have"]
+  # race: ["^decline", "do not wish"]
+
+# Required demographic questions (EEO). Nothing here = the "decline to answer" option is picked.
+# Each kind: regexes tried in order against the options; a single match is used.
+demographics: {}
+#  hispanic: ["^no\\b|not hispanic"]
+#  race: ["^decline"]
+#  veteran: ["not a (?:protected )?veteran|^no\\b(?!.*(?:answer|disclos))|never served|not (?:a )?(?:veteran|served)"]

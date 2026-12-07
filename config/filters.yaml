@@ -1,0 +1,27 @@
+# Global defaults. Override any key per category (categories.yaml > filters) or
+# per industry (industries.yaml > filters). Merge order: global < category < industry.
+us_only: true
+max_age_hours: 336            # 14 days: hard limit
+entry_level_max_age_hours: 4320  # 180 days for new-grad, junior, associate, Engineer I and 2027 titles still listed by the employer
+preferred_age_hours: 72       # newer postings rank first on equal scores
+internships: false            # true = accept intern/co-op titles
+intern_terms: [intern, interns, internship, internships, co-op, coop]
+title_exclude: [senior, sr, staff, principal, lead, manager, director, head, vp, vice president, architect, III, IV, V, distinguished, fellow, "(demo)", "[demo]"]
+title_exclude_exceptions: ["member of technical staff"]
+max_required_years: 3         # more than this as a REQUIRED minimum is rejected; 3 goes to the scorer
+employment_exclude: [paid per task, output-based, freelance, "1099", corp-to-corp, c2c, contract-to-hire, part-time only]
+company_exclude: []
+location_include: []          # empty = all US locations
+location_exclude: []
+description_exclude: []
+# Gates the LLM missed in testing: continued enrollment, and starts before graduation.
+description_exclude_regex:
+  - 'courses?(\(s\)|work)?( or more)?[^.\n]{0,20} remaining[^.\n]{0,80}(post|after|following)'
+  - 'return(ing)? to (school|college|university|(a |your |their )?(degree|academic) program)'
+  - 'start[^.\n]{0,40} before [^.\n]{0,20}2026'
+  - '#demo\b|\bthis is a (demo|test) (job|posting)|\b(demo|test) posting, do not apply'   # not a real job
+# Rejected unless the location also names the US or a US state.
+non_us_terms: [United Kingdom, UK, England, London, Canada, Toronto, Vancouver, Montreal, Ottawa, Ontario, Dublin, Bengaluru, Bangalore, Hyderabad, Paris, Berlin, Munich, Amsterdam, Tokyo, Sydney, Melbourne, Tel Aviv, Warsaw, Madrid, Barcelona, Lisbon, Zurich, Stockholm, Aarhus, Sao Paulo, Mexico City]
+max_scored_per_run: 30        # LLM cost cap
+max_per_batch: 10             # tailored resumes per run
+min_score_to_tailor: 65

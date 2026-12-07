@@ -1,0 +1,41 @@
+# First category whose title_keywords match the job title wins (top to bottom).
+# queries feed ApplyPilot discovery.
+categories:
+  technology-sales:
+    enabled: false
+    title_keywords: [sales development, business development representative, account executive, sdr, bdr, sales engineer associate, tech sales]
+    queries: [sales development representative, technology sales]
+  sales-engineering:
+    enabled: true
+    title_keywords: [sales engineer, sales engineering, presales engineer, pre-sales engineer, presales consultant, technical sales]
+    queries: [associate sales engineer new grad]
+  solutions-engineering:
+    enabled: true
+    title_keywords: [solutions engineer, solution engineer, solutions engineering, associate solutions architect, forward deployed, implementation engineer, customer engineer, deployment engineer]
+    queries: [associate solutions engineer]
+  technical-consulting:
+    enabled: true
+    title_keywords: [technical consultant, technology consultant, technology consulting, technical consulting, technology analyst, technology associate, software consultant, implementation consultant, data consultant, cloud consultant]
+    queries: [entry level technology consultant]
+  ai-ml:
+    enabled: true
+    title_keywords: [machine learning engineer, ml engineer, ai engineer, machine learning, artificial intelligence engineer, applied ai, ai/ml, genai, mlops, llm engineer, data scientist, applied scientist]
+    queries: [new grad machine learning engineer, entry level AI engineer]
+  cloud-engineering:
+    enabled: true
+    title_keywords: [cloud engineer, cloud developer, cloud support engineer, devops, site reliability, sre, systems development engineer, cloud operations, cloud administrator]
+    queries: [entry level cloud engineer]
+  data-engineering:
+    enabled: true
+    title_keywords: [data engineer, data engineering, analytics engineer, data platform, etl developer]
+    queries: [entry level data engineer]
+  software-engineering:
+    enabled: true
+    title_keywords: [software engineer, software engineering, software developer, software development engineer, software development, sde, swe, backend, back end, back-end, full stack, full-stack, fullstack, platform engineer, application developer, applications developer, programmer, web developer, member of technical staff, infrastructure engineer, product engineer, frontend engineer, front-end engineer, front end engineer, frontend developer, front-end developer, front end developer, junior developer, jr developer, jr. developer, entry level developer, developer i, developer 1, integration engineer]
+    title_word_sets: [[software, engineer], [software, developer], [engineering, new grads]]
+    ambiguous_titles:            # vague titles count only if the description has all these words
+      titles: [new grad, new grads, new college graduate, early career, university graduate, associate engineer]
+      description_all: [computer science, software engineer]
+    queries: [new grad software engineer, entry level software engineer, associate software engineer, junior software developer, backend engineer new grad]
+    filters: {}      # overrides of filters.yaml
+    scoring: {}      # overrides of scoring.yaml

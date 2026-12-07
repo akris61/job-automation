@@ -1,0 +1,50 @@
+{
+  "name": "ApplyPilot submitted webhook",
+  "active": false,
+  "settings": {},
+  "nodes": [
+    {
+      "id": "1",
+      "name": "Application submitted",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "applypilot-submitted",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "webhookId": "applypilot-submitted"
+    },
+    {
+      "id": "2",
+      "name": "Token valid and submitted",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const j=$input.first().json;\nconst ok=j.headers['x-applypilot-token']==='__TOKEN__' && j.body.event==='application.submitted';\nif(!ok) return [{json:{accepted:false}}];\nconst {url,title,company,site,location}=j.body;\nreturn [{json:{accepted:true,url,title,company:company||site,location}}];"
+      }
+    }
+  ],
+  "connections": {
+    "Application submitted": {
+      "main": [
+        [
+          {
+            "node": "Token valid and submitted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

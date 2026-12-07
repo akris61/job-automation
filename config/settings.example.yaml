@@ -1,0 +1,16 @@
+resume_matcher_url: http://127.0.0.1:8001/api/v1
+# Amazon and Costco sources are Seattle-only and the employer lists are Seattle-heavy
+# upstream, so only nationwide job boards are on.
+discovery: {sources: [jobspy], boards: [indeed, linkedin], results_per_query: 20}
+# Resume Matcher options: prompt_id nudge|keywords|full|heavy; pdf = its print settings.
+tailoring:
+  prompt_id: nudge
+  pdf: {pageSize: LETTER, compactMode: true, fontSize: 2, lineHeight: 2, sectionSpacing: 2, itemSpacing: 1, marginTop: 8, marginBottom: 8}
+max_resume_pages: 1
+min_parse_score: 70
+review: {min_relevance: 7}
+contacts: {provider: hunter, max_per_company: 3, require_verified: true}
+# Safety switches. Both stay false until you turn them on.
+allow_real_submissions: false
+allow_email_send: false
+max_pending: 40               # new jobs stop entering the approval queue at this many pending

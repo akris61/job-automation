@@ -1,0 +1,19 @@
+# category -> base resume (PDF or DOCX) under resumes/. Drop a file in, then run:
+#   ApplyPilot/.venv/bin/python bridge/bridge.py sync-resumes
+resumes:
+  software-engineering: software-engineering/base.pdf
+  data-engineering: software-engineering/base.pdf      # one resume can serve several categories
+  solutions-engineering: software-engineering/base.pdf
+  ai-ml: software-engineering/base.pdf
+  cloud-engineering: software-engineering/base.pdf
+  technical-consulting: software-engineering/base.pdf
+  sales-engineering: software-engineering/base.pdf
+  technology-sales: software-engineering/base.pdf
+# Optional LaTeX master per category: Resume Matcher's content is put into it and compiled with pdflatex.
+# Leave empty to use Resume Matcher's own PDF.
+templates: {}
+#  software-engineering: software-engineering/base.tex
+# Same thing, other name: a job keyword on the right counts as shown when the resume has the term on the left.
+equivalents:
+  Concurrency: [concurrent programming]
+  REST APIs: [RESTful APIs, RESTful web services]

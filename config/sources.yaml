@@ -1,0 +1,35 @@
+# Free job sources. Feeds are data files only: no code from these repos is run.
+feeds:
+  agnikulu: {enabled: true, url: "https://raw.githubusercontent.com/Agnikulu/Job-Postings/main/jobs_archive.json"}
+  applyguy: {enabled: true, url: "https://raw.githubusercontent.com/ApplyGuy/2027-New-Grad-Jobs/main/data/new-grad-jobs.json"}
+  mehek: {enabled: false, url: "https://raw.githubusercontent.com/mehek-builds/New-Grad-2027/main/csv/software-data.csv"}
+  tarive: {enabled: true, url: "https://raw.githubusercontent.com/Tar-ive/ML_Newgrad_2027/main/data/listings.json"}
+  # Benchmarked 2026-11-30: 21 and 1 new entry-level jobs. The Jobright READMEs link only to jobright.ai (0 direct links): left out.
+  riteshrana: {enabled: true, url: "https://jobs.riteshrana.engineer/jobs.json"}
+  openjobs: {enabled: true, url: "https://raw.githubusercontent.com/ConorsCode/open-jobs-data/HEAD/data/jobs.json"}
+  # Benchmarked 2026-11-30 (verified new jobs): speedyapply 77, simplify 51, earlycareerradar 49, aprameyak 43, wonofakind 33, headcount 19.
+  simplify: {enabled: true, url: "https://raw.githubusercontent.com/SimplifyJobs/New-Grad-Positions/dev/.github/scripts/listings.json"}
+  headcount: {enabled: true, url: "https://raw.githubusercontent.com/HeadcountLabs/new-grad-software-engineer-jobs/main/data/jobs.csv"}
+  aprameyak: {enabled: true, url: "https://raw.githubusercontent.com/aprameyak/2027-tech-jobs/main/listings.json"}
+  wonofakind: {enabled: true, url: "https://raw.githubusercontent.com/WonOfAKind/New-Grad-And-Internships-2027/main/data/roles.json"}
+  speedyapply: {enabled: true, url: "https://raw.githubusercontent.com/speedyapply/2027-SWE-College-Jobs/main/NEW_GRAD_USA.md"}
+  earlycareerradar: {enabled: false, url: "https://earlycareerradar.com/new-grad"}
+# job-forager publishes employer board lists, not jobs: its boards are polled through the employers' own public ATS APIs,
+# a slice per run (least recently polled first). Boards that answer 404 are skipped for 30 days.
+boards:
+  forager:
+    enabled: true
+    per_run: 3000
+    lists:
+      greenhouse: "https://raw.githubusercontent.com/nipunsomani/job-forager/master/data/greenhouse_companies.json"
+      ashby: "https://raw.githubusercontent.com/nipunsomani/job-forager/master/data/ashby_companies.json"
+      lever: "https://raw.githubusercontent.com/nipunsomani/job-forager/master/data/lever_companies.json"
+# JobSpy is ApplyPilot's existing discover stage (settings.yaml > discovery).
+verify_per_run: 400        # link checks per run, newest postings first
+max_failed_checks: 3       # then a link that keeps erroring is given up
+# Not an employer's own application page.
+aggregators: [linkedin.com, indeed.com, jobright.ai, simplify.jobs, trylitos.com, applyguy.ai, dreamworkhq.com, ziprecruiter.com, glassdoor.com, dice.com, go.vansh.nyc, zapply.jobs, jobs.workable.com, builtin.com, monster.com, appcast.io, recruitics.com]
+# Checked in code before any Gemini call.
+eligibility:
+  graduation: "2027-05"
+  max_required_years: 2

@@ -1,0 +1,4 @@
+# Weights must total 100. Override per category in categories.yaml > scoring.
+weights: {technical: 35, responsibilities: 25, seniority: 20, education: 15, preferred: 5}
+bands: {high_priority: 80, good_match: 65, lower_priority: 50}   # below = skip
+blocked_cap: 49               # max score when a hard requirement is verifiably not met

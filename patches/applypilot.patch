@@ -1,0 +1,1520 @@
+diff --git a/src/applypilot/apply/launcher.py b/src/applypilot/apply/launcher.py
+index a2b7d86..b08b4ea 100644
+--- a/src/applypilot/apply/launcher.py
++++ b/src/applypilot/apply/launcher.py
+@@ -9,6 +9,7 @@ import atexit
+ import json
+ import logging
+ import os
++import shutil
+ import platform
+ import queue
+ import re
+@@ -1348,6 +1349,42 @@ def _refresh_gmail_token() -> bool:
+ # MCP config
+ # ---------------------------------------------------------------------------
+ 
++def _guard_on() -> bool:
++    return os.environ.get("APPLYPILOT_GUARD") == "1"
++
++
++def _guarded(mcp: dict, worker_id: int, resume_txt: Path | None, dry_run: bool) -> dict:
++    """Put apply/guard.py in front of the Playwright server."""
++    pw = mcp["mcpServers"]["playwright"]
++    state = config.APP_DIR / f".guard-{worker_id}.json"
++    state.unlink(missing_ok=True)
++    mcp["mcpServers"]["playwright"] = {
++        "command": sys.executable,
++        "args": ["-m", "applypilot.apply.guard", pw["command"], *pw["args"]],
++        "env": {"GUARD_STATE": str(state), "GUARD_DRY_RUN": "1" if dry_run else "0",
++                "GUARD_RESUME": str(resume_txt or ""), "APPLYPILOT_DIR": str(config.APP_DIR)},
++    }
++    return mcp
++
++
++def _guard_verdict(worker_id: int, output: str, dry_run: bool) -> tuple[str, list[dict]] | None:
++    """The guard's record outranks the agent's own account of the run."""
++    try:
++        s = json.loads((config.APP_DIR / f".guard-{worker_id}.json").read_text())
++    except (OSError, ValueError):
++        return "unverified", []
++    if s["submits"]:
++        return None if "RESULT:APPLIED" in output else ("unverified", [])
++    asked = [r for r in s["refused"] if r["required"] and r["kind"] in ("unknown", "legal")]
++    if any(r["kind"] == "captcha" for r in s["refused"]):
++        return "captcha", []
++    if asked:
++        return "screening_questions", [{"question": r["question"], "field_type": r["kind"], "options": ""} for r in asked]
++    if "RESULT:APPLIED" in output:
++        return ("dry_run" if dry_run else "unverified"), []
++    return None
++
++
+ def _make_mcp_config(cdp_port: int, worker_id: int = 0) -> dict:
+     """Build MCP config dict for a specific CDP port.
+ 
+@@ -1428,6 +1465,20 @@ def _db_retry_commit(conn: "sqlite3.Connection", timeout: float = 300.0) -> None
+             delay = min(delay * 1.5, 30.0)
+ 
+ 
++# Shared by both acquire paths. 'failed' is retried only under the attempt cap and only when the
++# agent reported a failure: without a result line or after a timeout the form may have been sent.
++_NOT_ATTEMPTED_SQL = f"""(j.apply_status IS NULL OR j.apply_status = 'failed')
++    AND COALESCE(j.apply_attempts, 0) < {config.DEFAULTS["max_apply_attempts"]}
++    AND COALESCE(j.apply_error, '') NOT IN ('no_result_line', 'timeout')
++    AND j.applied_at IS NULL
++    AND NOT EXISTS (
++        SELECT 1 FROM jobs j2
++        WHERE j2.application_url = j.application_url
++          AND j2.application_url != ''
++          AND j2.url != j.url
++          AND j2.apply_status IN ('applied', 'in_progress', 'needs_human'))"""
++
++
+ def acquire_job(target_url: str | None = None,
+                 min_score: int | None = None,
+                 max_score: int | None = None,
+@@ -1498,19 +1549,18 @@ def acquire_job(target_url: str | None = None,
+                 logger.debug("stale-lock transition failed for %s", stale_url[:60], exc_info=True)
+ 
+         if target_url:
+-            like = f"%{target_url.split('?')[0].rstrip('/')}%"
+-            row = conn.execute("""
+-                SELECT url, title, site, application_url, tailored_resume_path,
+-                       fit_score, location, full_description, cover_letter_path, company
+-                FROM jobs
+-                WHERE (url = ? OR application_url = ? OR application_url LIKE ? OR url LIKE ?)
+-                  AND tailored_resume_path IS NOT NULL
+-                  AND (apply_status IS NULL OR apply_status != 'in_progress')
+-                ORDER BY
+-                    CASE WHEN url = ? OR application_url = ? THEN 0 ELSE 1 END
++            # Exact match only: on Indeed the job id is in the query string.
++            # Anything already applied, parked, manual or of unknown outcome is not eligible.
++            row = conn.execute(f"""
++                SELECT j.url, j.title, j.site, j.application_url, j.tailored_resume_path,
++                       j.fit_score, j.location, j.full_description, j.cover_letter_path, j.company
++                FROM jobs j
++                WHERE (j.url = ? OR j.application_url = ?)
++                  AND j.tailored_resume_path IS NOT NULL
++                  AND {_NOT_ATTEMPTED_SQL}
++                ORDER BY j.url != ?
+                 LIMIT 1
+-            """, (target_url, target_url, like, like,
+-                  target_url, target_url)).fetchone()
++            """, (target_url, target_url, target_url)).fetchone()
+         else:
+             blocked_sites, blocked_patterns = _load_blocked()
+             site_filter = " AND ".join(f"site != '{s}'" for s in blocked_sites) if blocked_sites else "1=1"
+@@ -1562,8 +1612,7 @@ def acquire_job(target_url: str | None = None,
+                        j.strategy
+                 FROM jobs j
+                 WHERE j.tailored_resume_path IS NOT NULL
+-                  AND (j.apply_status IS NULL OR j.apply_status = 'failed')
+-                  AND (j.apply_attempts IS NULL OR j.apply_attempts < {config.DEFAULTS["max_apply_attempts"]})
++                  AND {_NOT_ATTEMPTED_SQL}
+                   AND j.fit_score >= ?
+                   AND j.application_url IS NOT NULL
+                   AND j.application_url != ''
+@@ -1573,14 +1622,6 @@ def acquire_job(target_url: str | None = None,
+                   AND {url_filter}
+                   {company_excl}
+                   {age_filter}
+-                  AND NOT EXISTS (
+-                      SELECT 1 FROM jobs j2
+-                      WHERE j2.application_url = j.application_url
+-                        AND j2.application_url IS NOT NULL
+-                        AND j2.application_url != ''
+-                        AND j2.url != j.url
+-                        AND j2.apply_status IN ('applied', 'in_progress', 'needs_human')
+-                  )
+                 ORDER BY j.fit_score DESC, j.discovered_at DESC, j.url
+                 LIMIT 100
+             """, (min_score, *company_excl_params, *age_params)).fetchall()
+@@ -2059,7 +2100,10 @@ def run_job(job: dict, port: int, worker_id: int = 0,
+ 
+     # Write per-worker MCP config
+     mcp_config_path = config.APP_DIR / f".mcp-apply-{worker_id}.json"
+-    mcp_config_path.write_text(json.dumps(_make_mcp_config(port, worker_id=worker_id)), encoding="utf-8")
++    mcp = _make_mcp_config(port, worker_id=worker_id)
++    if _guard_on():
++        mcp = _guarded(mcp, worker_id, txt_path, dry_run)
++    mcp_config_path.write_text(json.dumps(mcp), encoding="utf-8")
+ 
+     # Build claude command
+     cmd = [
+@@ -2069,11 +2113,15 @@ def run_job(job: dict, port: int, worker_id: int = 0,
+         "--mcp-config", str(mcp_config_path),
+         "--strict-mcp-config",
+         "--permission-mode", "bypassPermissions",
++        # Browser and Gmail tools only: no shell or file access, and none of the owner's settings or memory.
++        "--tools", "",
++        "--setting-sources", "",
+         "--no-session-persistence",
+         "--disallowedTools", ",".join([
+             # browser_install restarts the browser in CDP mode, breaking the session
+             "mcp__playwright__browser_install",
+             # Block Gmail write tools (read-only access for email verification)
++            "mcp__gmail__send_email",
+             "mcp__gmail__draft_email", "mcp__gmail__modify_email",
+             "mcp__gmail__delete_email", "mcp__gmail__download_attachment",
+             "mcp__gmail__batch_modify_emails", "mcp__gmail__batch_delete_emails",
+@@ -2118,6 +2166,7 @@ def run_job(job: dict, port: int, worker_id: int = 0,
+     start = time.time()
+     stats: dict = {}
+     proc = None
++    password = config.site_password()
+ 
+     try:
+         proc = subprocess.Popen(
+@@ -2167,7 +2216,7 @@ def run_job(job: dict, port: int, worker_id: int = 0,
+             lf.write(log_header)
+ 
+             for line in proc.stdout:
+-                line = line.strip()
++                line = config.redact(line.strip(), password)
+                 if not line:
+                     continue
+                 # Check for user takeover between output lines
+@@ -2286,6 +2335,8 @@ def run_job(job: dict, port: int, worker_id: int = 0,
+         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+         job_log = config.LOG_DIR / f"claude_{ts}_w{worker_id}_{job.get('site', 'unknown')[:20]}.txt"
+         job_log.write_text(output, encoding="utf-8")
++        os.chmod(job_log, 0o600)
++        os.chmod(worker_log, 0o600)
+ 
+         if stats:
+             cost = stats.get("cost_usd", 0)
+@@ -2313,6 +2364,13 @@ def run_job(job: dict, port: int, worker_id: int = 0,
+         def _clean_reason(s: str) -> str:
+             return re.sub(r'[*`"]+$', '', s).strip()
+ 
++        from applypilot.apply.webhook import is_confirmed
++        job["_submission_confirmed"] = is_confirmed(output, dry_run)
++
++        if _guard_on() and (verdict := _guard_verdict(worker_id, output, dry_run)):
++            reason, asked = verdict
++            return f"needs_human:{reason}:{job.get('application_url') or job['url']}", duration_ms, asked or screening_qs
++
+         for result_status in ["APPLIED", "ALREADY_APPLIED", "SUCCESS", "EXPIRED", "CAPTCHA", "LOGIN_ISSUE"]:
+             if f"RESULT:{result_status}" in output:
+                 # Normalize SUCCESS/ALREADY_APPLIED -> applied (already applied counts as applied)
+@@ -2425,6 +2483,8 @@ def run_job(job: dict, port: int, worker_id: int = 0,
+             _claude_procs.pop(worker_id, None)
+         if proc is not None and proc.poll() is None:
+             _kill_process_tree(proc.pid)
++        # Browser snapshots hold everything typed into forms, including the site password.
++        shutil.rmtree(worker_dir / ".playwright-mcp", ignore_errors=True)
+ 
+ 
+ # ---------------------------------------------------------------------------
+diff --git a/src/applypilot/apply/orchestrator.py b/src/applypilot/apply/orchestrator.py
+index 7415555..bc9c0a9 100644
+--- a/src/applypilot/apply/orchestrator.py
++++ b/src/applypilot/apply/orchestrator.py
+@@ -106,37 +106,9 @@ def _probe_for_reconnect(worker_id: int, port: int) -> tuple[int | None, str | N
+     )
+     add_event(f"[W{worker_id}] Reconnecting to existing Chrome (pid {pid})")
+ 
+-    # Find the job this worker was applying to when the pipeline was killed.
+-    # acquire_job() sets agent_id = "worker-{N}" when locking a job.
+-    try:
+-        conn = get_connection()
+-        row = conn.execute(
+-            "SELECT url, application_url, title FROM jobs "
+-            "WHERE apply_status = 'in_progress' AND agent_id = ? "
+-            "ORDER BY last_attempted_at DESC LIMIT 1",
+-            (f"worker-{worker_id}",),
+-        ).fetchone()
+-        if row:
+-            job_url = row["url"]
+-            apply_url = row["application_url"] or row["url"]
+-            title = row["title"] or apply_url
+-            # Reset the lock so acquire_job() can re-acquire it normally
+-            conn.execute(
+-                "UPDATE jobs SET apply_status = NULL, agent_id = NULL WHERE url = ?",
+-                (job_url,),
+-            )
+-            commit_with_retry(conn)
+-            add_event(
+-                f"[W{worker_id}] Found interrupted job: {title[:40]} — will resume"
+-            )
+-            logger.info("[W%d] Interrupted job reset for reconnect: %s", worker_id, apply_url[:80])
+-            return pid, apply_url
+-        else:
+-            add_event(f"[W{worker_id}] No interrupted job found — Chrome has next job")
+-            return pid, None
+-    except Exception as exc:
+-        logger.warning("[W%d] Reconnect probe: could not look up interrupted job: %s", worker_id, exc)
+-        return pid, None
++    # An interrupted job may already have been sent, so it stays in_progress for
++    # the owner to check; the run continues with the job it was asked for.
++    return pid, None
+ 
+ 
+ def worker_loop(worker_id: int = 0, limit: int = 1,
+@@ -327,6 +299,8 @@ def _worker_loop_body(
+                     break
+                 elif result == "applied":
+                     mark_result(job["url"], "applied", duration_ms=duration_ms)
++                    from applypilot.apply.webhook import notify_applied
++                    notify_applied(job)
+                     _record_job_history(worker_id, job, result, duration_ms)
+                     applied += 1
+                     update_state(worker_id, jobs_applied=applied,
+@@ -397,7 +371,7 @@ def _worker_loop_body(
+                         nh_detail = nh_detail.strip()
+ 
+                     # --- Screening Q&A: interactive TUI answers + relaunch ---
+-                    if nh_reason == "screening_questions" and screening_qs:
++                    if nh_reason == "screening_questions" and screening_qs and not no_hitl:
+                         add_event(f"[W{worker_id}] Q&A: {len(screening_qs)} question(s) — waiting for answers")
+                         update_state(worker_id, status="waiting_answer",
+                                      last_action=f"Q&A: {len(screening_qs)} question(s)")
+@@ -427,6 +401,9 @@ def _worker_loop_body(
+                         continue
+ 
+                     # --- General HITL: keep Chrome open, inject banner, wait ---
++                    if nh_reason == "screening_questions" and screening_qs:
++                        nh_detail = "\n".join(f"{q['question']} [{q.get('options') or q.get('field_type') or ''}]"
++                                              for q in screening_qs)
+                     nh_instructions = get_hitl_instruction(nh_reason)
+                     if nh_detail:
+                         nh_instructions = f"{nh_instructions}\n\nAgent detail: {nh_detail}"
+@@ -616,35 +593,7 @@ def main(limit: int = 1, target_url: str | None = None,
+     console = Console()
+     _prev_focus_mode: str | None = None  # set before workers start; restored in finally
+ 
+-    # Re-queue any jobs stuck in needs_human from a previous session.
+-    # Their Chrome windows are gone (killed by _kill_on_port() when workers start),
+-    # so reset them to NULL so they get picked up as normal jobs.
+-    _boot_conn = get_connection()
+-    # P0.5 leak (d) from decision #31: pull URLs first, then bulk-update,
+-    # then emit per-row state transitions back to ready_to_apply.
+-    _nh_urls = [r[0] for r in _boot_conn.execute(
+-        "SELECT url FROM jobs WHERE apply_status='needs_human'"
+-    ).fetchall()]
+-    _nh_count = len(_nh_urls)
+-    if _nh_count > 0:
+-        _boot_conn.execute(
+-            "UPDATE jobs SET apply_status=NULL, apply_category=NULL, "
+-            "needs_human_reason=NULL, needs_human_url=NULL, "
+-            "needs_human_instructions=NULL WHERE apply_status='needs_human'"
+-        )
+-        for _nh_url in _nh_urls:
+-            try:
+-                transition_state(
+-                    _boot_conn, _nh_url, "ready_to_apply",
+-                    reason="startup re-queue from needs_human",
+-                    force=True,
+-                )
+-            except Exception:
+-                logger.debug("startup re-queue transition failed for %s",
+-                             _nh_url[:60], exc_info=True)
+-        commit_with_retry(_boot_conn)
+-        console.print(f"[yellow]Re-queued {_nh_count} needs_human job(s) from previous session[/yellow]")
+-        logger.info("Startup: re-queued %d needs_human jobs from previous session", _nh_count)
++    # Parked (needs_human) jobs stay parked across runs; only the owner resumes them.
+ 
+     if continuous:
+         effective_limit = 0
+diff --git a/src/applypilot/apply/prompt.py b/src/applypilot/apply/prompt.py
+index 0abbece..5e87e76 100644
+--- a/src/applypilot/apply/prompt.py
++++ b/src/applypilot/apply/prompt.py
+@@ -74,7 +74,8 @@ def _build_profile_summary(profile: dict) -> str:
+ 
+     # Compensation
+     currency = comp.get("salary_currency", "USD")
+-    lines.append(f"Salary Expectation: ${comp['salary_expectation']} {currency}")
++    lines.append(f"Salary Expectation: ${comp['salary_expectation']} {currency}"
++                 if comp.get("salary_expectation") else "Salary Expectation: Open / negotiable")
+ 
+     # Experience
+     if exp.get("years_of_experience_total"):
+@@ -118,30 +119,30 @@ def _build_profile_summary(profile: dict) -> str:
+             lines.append(f"Languages: {', '.join(languages)}")
+ 
+     # Availability
+-    lines.append(f"Available: {avail.get('earliest_start_date', 'Immediately')}")
++    lines.append(f"Available: {avail.get('earliest_start_date', 'not specified. If required, output RESULT:NEEDS_HUMAN')}")
+ 
+     # Standard responses
+-    lines.extend([
+-        "Age 18+: Yes",
+-        "Background Check: Yes",
+-        "Felony: No",
+-        "Previously Worked Here: No",
+-        "How Heard: Online Job Board",
+-    ])
++    # (from the profile only; never assumed)
++    std = p.get("standard_answers", {})
++    for label, key in (("Age 18+", "age_18_plus"), ("Background Check", "background_check"),
++                       ("Felony", "felony")):
++        lines.append(f"{label}: {std.get(key) or 'not specified. If required, output RESULT:NEEDS_HUMAN'}")
++    lines.append(f"Previously Worked Here: {std.get('previously_worked_here') or 'not specified. If required, output RESULT:NEEDS_HUMAN'}")
++    lines.append("How Heard: Online Job Board")
+ 
+     # EEO
+-    lines.append(f"Gender: {eeo.get('gender', 'Decline to self-identify')}")
+-    lines.append(f"Sexual Orientation: {eeo.get('sexual_orientation', 'I do not wish to answer')}")
+-    lines.append(f"Transgender: {eeo.get('transgender', 'I do not wish to answer')}")
++    lines.append(f"Gender: {eeo.get('gender') or 'not specified. Leave blank; if required, output RESULT:NEEDS_HUMAN'}")
++    lines.append(f"Sexual Orientation: {eeo.get('sexual_orientation') or 'not specified. Leave blank; if required, output RESULT:NEEDS_HUMAN'}")
++    lines.append(f"Transgender: {eeo.get('transgender') or 'not specified. Leave blank; if required, output RESULT:NEEDS_HUMAN'}")
+     dob = eeo.get('date_of_birth', '')
+     if dob:
+         lines.append(f"Date of Birth: {dob}")
+-    lines.append(f"Race/Ethnicity: {eeo.get('race_ethnicity', 'Decline to self-identify')}")
++    lines.append(f"Race/Ethnicity: {eeo.get('race_ethnicity') or 'not specified. Leave blank; if required, output RESULT:NEEDS_HUMAN'}")
+     hispanic = eeo.get('hispanic_latino', '')
+     if hispanic:
+         lines.append(f"Hispanic or Latino: {hispanic}")
+-    lines.append(f"Veteran: {eeo.get('veteran_status', 'I am not a protected veteran')}")
+-    disability = eeo.get('disability_status', 'No, I do not have a disability')
++    lines.append(f"Veteran: {eeo.get('veteran_status') or 'not specified. Leave blank; if required, output RESULT:NEEDS_HUMAN'}")
++    disability = eeo.get('disability_status') or 'not specified. Leave blank; if required, output RESULT:NEEDS_HUMAN'
+     disability_pressed = eeo.get('disability_if_pressed', '')
+     if disability_pressed:
+         lines.append(f"Disability: {disability} (if required to answer: {disability_pressed})")
+@@ -168,6 +169,11 @@ def _build_location_check(profile: dict, search_config: dict) -> str:
+     else:
+         city_list = primary_city
+ 
++    if not accept_patterns:
++        return """== LOCATION CHECK ==
++Any US location (remote, hybrid or onsite) is acceptable. Stop with RESULT:FAILED:not_eligible_location
++only when the job is restricted to a non-US country."""
++
+     return f"""== LOCATION CHECK (do this FIRST before any form) ==
+ Read the job page. Determine the work arrangement. Then decide:
+ - "Remote" in the US or "work from anywhere" -> ELIGIBLE. Apply.
+@@ -188,7 +194,11 @@ def _build_salary_section(profile: dict) -> str:
+     """
+     comp = profile["compensation"]
+     currency = comp.get("salary_currency", "USD")
+-    floor = comp["salary_expectation"]
++    floor = comp.get("salary_expectation") or ""
++    if not floor:
++        return """== SALARY ==
++The candidate is open to any salary. Posted range -> answer within it (midpoint). Text field -> "Open / negotiable".
++A required number with no posted range -> output RESULT:NEEDS_HUMAN rather than inventing one."""
+     range_min = comp.get("salary_range_min", floor)
+     range_max = comp.get("salary_range_max", str(int(floor) + 20000) if floor.isdigit() else floor)
+     conversion_note = comp.get("currency_conversion_note", "")
+@@ -216,11 +226,10 @@ ${floor} {currency} is the FLOOR. Never go below it. But don't always use it eit
+ 
+ Decision tree:
+ 1. Job posting shows a range (e.g. "$120K-$160K")? -> Answer with the MIDPOINT ($140K).
+-2. Title says Senior, Staff, Lead, Principal, Architect, or level II/III/IV? -> Minimum $110K {currency}. Use midpoint of posted range if higher.
+-3. {convert_line}
+-4. No salary info anywhere? -> Use ${floor} {currency}.
+-5. Asked for a range? -> Give posted midpoint minus 10% to midpoint plus 10%. No posted range? -> "${range_min}-${range_max} {currency}".
+-6. Hourly rate? -> Divide your annual answer by 2080. ({hourly_line})"""
++2. {convert_line}
++3. No salary info anywhere? -> Use ${floor} {currency}.
++4. Asked for a range? -> Give posted midpoint minus 10% to midpoint plus 10%. No posted range? -> "${range_min}-${range_max} {currency}".
++5. Hourly rate? -> Divide your annual answer by 2080. ({hourly_line})"""
+ 
+ 
+ def _build_screening_section(profile: dict) -> str:
+@@ -231,16 +240,28 @@ def _build_screening_section(profile: dict) -> str:
+     years = exp.get("years_of_experience_total", "multiple")
+     target_role = exp.get("target_role", personal.get("current_job_title", "software engineer"))
+     work_auth = profile["work_authorization"]
++    relocation = profile.get("availability", {}).get("relocation") or (
++        "not specified in profile. If required, output RESULT:NEEDS_HUMAN rather than guess")
++
++    return f"""== SCREENING QUESTIONS ==
++UNKNOWN ANSWERS (owner's instruction): answer only from the APPLICANT PROFILE, the resume and KNOWN SCREENING ANSWERS.
++If a REQUIRED question is not answered there (legal, eligibility, clearance, demographic, personal, identifiers, references,
++experience), do not guess: fill everything else you can, then stop with RESULT:NEEDS_HUMAN:screening_questions:<url> and one
++SCREENING_Q:question|field type|options line per unanswered question. Leave optional unknown questions blank.
++Never claim experience, skills, degrees, licenses or clearances the profile or resume does not show.
++Agreements are not questions: never accept an arbitration agreement, class action or jury waiver, or liability release
++unless KNOWN SCREENING ANSWERS says Yes to that exact agreement by name for this company.
++If one is required, stop with RESULT:NEEDS_HUMAN:screening_questions and a SCREENING_Q line. Ordinary application
++certifications (truthfulness, privacy notice, background checks) are fine.
+ 
+-    return f"""== SCREENING QUESTIONS (be strategic) ==
+ Hard facts -> answer truthfully from the profile. No guessing. This includes:
+-  - Location/relocation: lives in {city}, cannot relocate
++  - Location: lives in {city}. Relocation: {relocation}
+   - Work authorization: {work_auth.get('legally_authorized_to_work', 'see profile')}
+   - Citizenship, clearance, licenses, certifications: answer from profile only
+   - Criminal/background: answer from profile only
+   - Languages: ONLY claim proficiency in languages listed in the APPLICANT PROFILE above. If asked about ANY other language (German, Mandarin, Japanese, etc.), answer NO / Not proficient. Never fabricate language skills.
+ 
+-Skills and tools -> be confident about TECHNICAL skills. This candidate is a {target_role} with {years} years experience. If the question asks "Do you have experience with [tool]?" and it's in the same domain (DevOps, backend, ML, cloud, automation), answer YES. Software engineers learn tools fast. Don't sell short. But NEVER claim fluency in human languages not listed in the profile.
++Skills and tools -> This candidate is a {target_role} with {years} years experience. Answer YES only to tools and skills that appear in the profile or the tailored resume. Otherwise answer NO, or the lowest truthful option. Never claim fluency in human languages not listed in the profile.
+ 
+ Open-ended questions ("Why do you want this role?", "Tell us about yourself", "What interests you?") -> Write 2-3 sentences. Be specific to THIS job. Reference something from the job description. Connect it to a real achievement from the resume. No generic fluff. No "I am passionate about..." -- sound like a real person.
+ 
+@@ -306,6 +327,12 @@ def _build_captcha_section() -> str:
+     config.load_env()
+     capsolver_key = os.environ.get("CAPSOLVER_API_KEY", "")
+ 
++    if not capsolver_key:
++        return """== CAPTCHA ==
++Never click, solve or work around a CAPTCHA or "I am not a robot" check. Wherever other steps say CAPTCHA DETECT, only look
++for a visible one in the snapshot you already have. If one blocks you, stop with RESULT:NEEDS_HUMAN:captcha:<url> so the owner
++can do it. An invisible CAPTCHA that blocks nothing can be ignored."""
++
+     return f"""== CAPTCHA ==
+ You solve CAPTCHAs via the CapSolver REST API. No browser extension. You control the entire flow.
+ API key: {capsolver_key or 'NOT CONFIGURED — skip to MANUAL FALLBACK for all CAPTCHAs'}
+@@ -510,7 +537,8 @@ def _build_qa_section(doc_format: str | None = None) -> str:
+     extension (e.g. "Resume.pdf" while running in DOCX mode) are suppressed
+     so the agent doesn't get redirected to a filename that no longer exists.
+     """
+-    all_qa = get_all_qa(doc_format=doc_format)
++    # Only answers the owner gave are reused; the agent's own earlier answers are not facts.
++    all_qa = [q for q in get_all_qa(doc_format=doc_format) if q["answer_source"] == "human" and q["answer_text"].strip()]
+     if not all_qa:
+         return ""
+ 
+@@ -622,7 +650,7 @@ def build_prompt(job: dict, tailored_resume: str,
+         cl_display = (
+             f"None available. Skip if optional. If required, write 2 factual "
+             f"sentences: (1) relevant experience from the resume that matches "
+-            f"this role, (2) available immediately and based in {city}."
++            f"this role, (2) start date {profile.get('availability', {}).get('earliest_start_date', 'negotiable')}, based in {city}."
+         )
+     else:
+         cl_display = cover_letter_text
+@@ -636,12 +664,13 @@ def build_prompt(job: dict, tailored_resume: str,
+ 
+     # Location variables for form field handling
+     location_cfg = search_config.get("location", {})
+-    location_primary = personal.get("city", location_cfg.get("primary", "Seattle"))
+-    location_state = personal.get("province_state", "WA")
++    location_primary = personal.get("city", location_cfg.get("primary", ""))
++    location_state = personal.get("province_state", "")
+     location_full = f"{location_primary}, {location_state}"  # e.g. "Seattle, WA"
+     # Acceptable office locations (excludes "Remote" which is handled separately)
+     location_accept = [p for p in location_cfg.get("accept_patterns", []) if p.lower() != "remote"]
+-    location_accept_priority = ", ".join(location_accept) if location_accept else location_primary
++    location_accept_priority = (", ".join(location_accept) if location_accept
++                                else "the location named in this job posting")
+ 
+     # LinkedIn Easy Apply — configurable autocomplete behavior
+     # linkedin_type_chars: how many leading characters to type one-by-one before
+@@ -664,6 +693,11 @@ def build_prompt(job: dict, tailored_resume: str,
+     # DB accounts as base, profile.json overrides
+     from applypilot.database import get_accounts_for_prompt
+     site_credentials = get_accounts_for_prompt()
++    if os.environ.get("APPLYPILOT_GUARD") == "1" and personal.get("password"):
++        from applypilot.apply.guard import PLACEHOLDER
++        personal["password"] = PLACEHOLDER  # the guard types the real one
++        for creds in site_credentials.values():
++            creds["password"] = PLACEHOLDER
+     site_credentials.update(profile.get("site_credentials", {}))
+ 
+     # Preferred display name
+@@ -870,8 +904,7 @@ in the KNOWN SCREENING ANSWERS section. The form will still be open in the brows
+ 2. browser_snapshot to read the page. Then run CAPTCHA DETECT (see CAPTCHA section). If a CAPTCHA is found, solve it before continuing.
+ 3. LOCATION CHECK. Read the page for location info. If not eligible, output RESULT and stop.
+ 4. Find and click the Apply button. If email-only (page says "email resume to X"):
+-   - send_email with subject "Application for {job['title']} -- {display_name}", body = 2-3 sentence pitch + contact info, attach resume: ["{resume_doc_path}"]
+-   - Output RESULT:APPLIED. Done.
++   - Email-only application: do NOT send email. Output RESULT:NEEDS_HUMAN:email_application:{job.get('application_url') or job['url']}
+    After clicking Apply: browser_snapshot. Run CAPTCHA DETECT -- many sites trigger CAPTCHAs right after the Apply click. If found, solve before continuing.
+ 5. Login wall?
+    5a. FIRST: check the URL. If you landed on {', '.join(blocked_sso)}, or any SSO/OAuth page -> STOP. Output RESULT:FAILED:sso_required. Do NOT try to sign in to Google/Microsoft/SSO.
+@@ -897,7 +930,7 @@ in the KNOWN SCREENING ANSWERS section. The form will still be open in the brows
+           - Password: {personal.get('password', '')}  ← USE THIS EXACT PASSWORD (do NOT generate random)
+           - Complete email verification via Gmail MCP (step 5h).
+           - After successful account creation, output:
+-            ACCOUNT_CREATED:{{"site":"<employer name>","email":"{personal['email']}","password":"{personal.get('password', '')}","domain":"<exact subdomain e.g. blueorigin.wd5.myworkdayjobs.com>","login_method":"email"}}
++            ACCOUNT_CREATED:{{"site":"<employer name>","email":"{personal['email']}","password":"[redacted]","domain":"<exact subdomain e.g. blueorigin.wd5.myworkdayjobs.com>","login_method":"email"}}
+           - Then continue the application from the top.
+      (v)  Only escalate to RESULT:NEEDS_HUMAN:login_required if email verification fails
+           after 3 Gmail MCP attempts AND there is no SMS fallback.
+@@ -919,7 +952,7 @@ in the KNOWN SCREENING ANSWERS section. The form will still be open in the brows
+           - Password: {personal.get('password', '')}  ← USE THIS EXACT PASSWORD (do NOT generate random)
+           - Complete email verification via Gmail MCP (step 5h).
+           - After successful account creation, output:
+-            ACCOUNT_CREATED:{{"site":"<employer name>","email":"{personal['email']}","password":"{personal.get('password', '')}","domain":"<exact subdomain e.g. careers-healthedge.icims.com>","login_method":"email"}}
++            ACCOUNT_CREATED:{{"site":"<employer name>","email":"{personal['email']}","password":"[redacted]","domain":"<exact subdomain e.g. careers-healthedge.icims.com>","login_method":"email"}}
+           - Then continue the application from the top.
+      (v)  Only escalate to RESULT:NEEDS_HUMAN:login_required if BOTH LinkedIn AND email/password
+           fail after 2 attempts each.
+@@ -941,7 +974,7 @@ in the KNOWN SCREENING ANSWERS section. The form will still be open in the brows
+    5e. After clicking Login/Sign-in: run CAPTCHA DETECT. Login pages frequently have invisible CAPTCHAs that silently block form submissions. If found, solve it then retry login.
+    5f. Sign in failed? Check if the current site's domain matches ANY of these NO-SIGNUP domains: {', '.join(no_signup_domains)}. If YES -> NEVER create an account. Output RESULT:FAILED:login_required immediately. The user will log in manually in the Chrome worker window, then retry.
+    5g. NOT a no-signup domain (i.e. it's an employer/ATS site like Workday, iCIMS, etc.)? Sign up IS allowed. Use email {personal['email']} and password {personal.get('password', '')} (use this EXACT password — do NOT generate a random one). After successful signup, output this line EXACTLY (JSON format):
+-       ACCOUNT_CREATED:{{"site":"<company name>","email":"{personal['email']}","password":"{personal.get('password', '')}","domain":"<site domain>","login_method":"email"}}
++       ACCOUNT_CREATED:{{"site":"<company name>","email":"{personal['email']}","password":"[redacted]","domain":"<site domain>","login_method":"email"}}
+        If you signed in via LinkedIn OAuth instead of email/password, set "login_method":"linkedin" and "password":"" in the JSON.
+    5h. Need email verification (code or link)?
+        CRITICAL: You MUST attempt Gmail MCP search_emails at least 3 times before giving up.
+@@ -1101,9 +1134,8 @@ RESULT:FAILED:reason -- any other failure (brief reason)
+   These ask which physical or remote location you are applying for.
+   Selection priority order: {location_accept_priority}, Remote.
+   Strategy: (1) snapshot the available options, (2) pick the FIRST acceptable match from the priority list.
+-  If "Seattle" is an option → select it. If not, try Bellevue, Kirkland, Redmond in order. If none match, try "Remote" if offered.
+   If NONE of the acceptable locations are offered and it is a required field → output RESULT:FAILED:not_eligible_location.
+-  NEVER select locations outside the acceptable list (e.g. Everett, Bothell, Renton, Tacoma, or any non-US city) even if they are the only options — those roles are not eligible.
++  NEVER select locations outside the acceptable list even if they are the only options.
+ - LINKEDIN EASY APPLY — button visibility, location, email, and first name fields:
+   The LinkedIn Easy Apply flow has several non-standard behaviors — treat them specially.
+ 
+@@ -1126,7 +1158,7 @@ RESULT:FAILED:reason -- any other failure (brief reason)
+   (3) browser_wait_for time: 1.5 — LinkedIn autocomplete can be slow.
+   (4) browser_snapshot — look for a dropdown suggestion list.
+   (5) browser_click the suggestion matching "{location_full}" or any variant like
+-      "Seattle, Washington, United States" or "Seattle, WA" — pick the most specific match.
++      with the full state or country name — pick the most specific match.
+   (6) browser_snapshot to confirm the field shows the selected location before proceeding.
+   If the dropdown still hasn't appeared after typing all {len(_location_type_prefix)} characters, wait 2s more and snapshot again.
+   If it still fails, try browser_type with a different prefix (e.g. "{location_full[:5]}") one char at a time.
+diff --git a/src/applypilot/config.py b/src/applypilot/config.py
+index 95346f7..403aa04 100644
+--- a/src/applypilot/config.py
++++ b/src/applypilot/config.py
+@@ -3,6 +3,7 @@
+ import os
+ import platform
+ import shutil
++import subprocess
+ from pathlib import Path
+ 
+ # User data directory — all user-specific files live here
+@@ -115,7 +116,32 @@ def load_profile() -> dict:
+         raise FileNotFoundError(
+             f"Profile not found at {PROFILE_PATH}. Run `applypilot init` first."
+         )
+-    return json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
++    profile = json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
++    service = os.environ.get("APPLYPILOT_KEYCHAIN_SERVICE")
++    if service and not profile["personal"].get("password"):
++        r = subprocess.run(["security", "find-generic-password", "-s", service, "-a", "site-login", "-w"],
++                           capture_output=True, text=True, timeout=20)
++        profile["personal"]["password"] = r.stdout.strip() if r.returncode == 0 else ""
++    return profile
++
++
++REDACTED = "[redacted]"
++
++
++def site_password() -> str:
++    """The default site password, or "" when there is none."""
++    try:
++        return load_profile()["personal"].get("password") or ""
++    except (OSError, KeyError, ValueError, subprocess.SubprocessError):
++        return ""
++
++
++def redact(text: str, password: str) -> str:
++    """Remove the password (plain or JSON-escaped) from agent output before it is logged or stored."""
++    import json
++    if len(password) < 4:
++        return text
++    return text.replace(json.dumps(password)[1:-1], REDACTED).replace(password, REDACTED)
+ 
+ 
+ def load_search_config() -> dict:
+diff --git a/src/applypilot/database.py b/src/applypilot/database.py
+index 369b22a..9f8bcde 100644
+--- a/src/applypilot/database.py
++++ b/src/applypilot/database.py
+@@ -1316,6 +1316,8 @@ def get_accounts_for_prompt(conn: sqlite3.Connection | None = None) -> dict[str,
+     rows = conn.execute(
+         "SELECT domain, email, password, notes FROM accounts ORDER BY created_at DESC"
+     ).fetchall()
++    from applypilot.config import REDACTED, site_password
++    default = site_password()
+     # Most recent account per exact domain wins
+     accounts: dict[str, dict] = {}
+     for row in rows:
+@@ -1323,7 +1325,7 @@ def get_accounts_for_prompt(conn: sqlite3.Connection | None = None) -> dict[str,
+         if domain not in accounts:
+             accounts[domain] = {
+                 "email": row["email"],
+-                "password": row["password"] or "",
++                "password": default if row["password"] == REDACTED else row["password"] or "",
+                 "login_method": row["notes"] or "",
+             }
+ 
+diff --git a/src/applypilot/discovery/jobspy.py b/src/applypilot/discovery/jobspy.py
+index 02679dd..fca705b 100644
+--- a/src/applypilot/discovery/jobspy.py
++++ b/src/applypilot/discovery/jobspy.py
+@@ -141,6 +141,9 @@ def _location_ok(location: str | None, accept: list[str], reject: list[str]) ->
+         if r.lower() in loc:
+             return False
+ 
++    if not accept:
++        return True  # no accept list configured
++
+     # Accept matches
+     for a in accept:
+         if a.lower() in loc:
+@@ -168,7 +171,7 @@ def store_jobspy_results(conn: sqlite3.Connection, df, source_label: str) -> tup
+                 continue
+ 
+             title = str(row.get("title", "")) if str(row.get("title", "")) != "nan" else None
+-            _company = str(row.get("company", "")) if str(row.get("company", "")) != "nan" else None
++            company = str(row.get("company", "")) if str(row.get("company", "")) != "nan" else None
+             location_str = str(row.get("location", "")) if str(row.get("location", "")) != "nan" else None
+ 
+             # Build salary string from min/max
+@@ -223,10 +226,10 @@ def store_jobspy_results(conn: sqlite3.Connection, df, source_label: str) -> tup
+             try:
+                 conn.execute(
+                     "INSERT INTO jobs (url, title, salary, description, location, site, strategy, discovered_at, "
+-                    "full_description, application_url, detail_scraped_at, posted_at, state) "
+-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
++                    "full_description, application_url, detail_scraped_at, posted_at, state, company) "
++                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     (url, title, salary, description, location_str, site_label, strategy, now,
+-                     full_description, apply_url, detail_scraped_at, posted_at, initial_state),
++                     full_description, apply_url, detail_scraped_at, posted_at, initial_state, company),
+                 )
+                 conn.execute(
+                     "INSERT INTO job_state_transitions "
+diff --git a/src/applypilot/scoring/scorer.py b/src/applypilot/scoring/scorer.py
+index 6c4af61..1ff4b38 100644
+--- a/src/applypilot/scoring/scorer.py
++++ b/src/applypilot/scoring/scorer.py
+@@ -25,7 +25,7 @@ SCORE_PROMPT_TEMPLATE = """You are a job fit evaluator. Given a candidate's resu
+ THE CANDIDATE: {candidate_summary}
+ 
+ ⚠️ GEOGRAPHY CHECK — DO THIS FIRST, BEFORE ANYTHING ELSE:
+-The candidate is US-based (Seattle, WA). Any role restricted to non-US geography is INELIGIBLE.
++The candidate is US-based. Any role restricted to non-US geography is INELIGIBLE.
+ Read the FULL description for buried sentences like "This role will be remote and based in the UK"
+ or "Remote — Ontario, BC or Alberta". A perfect tech stack on a non-US role is still INELIGIBLE.
+ 
+@@ -44,18 +44,14 @@ If non_us_only, you MAY still produce a SCORE based on tech-stack fit (for audit
+ eligibility tag is what determines whether the application proceeds.
+ 
+ SCORING CRITERIA:
+-- 10: Near-perfect IC engineering match. The role is a software/platform/infrastructure engineer position requiring the candidate's exact stack (Go/Kotlin/Python/Java, distributed systems, K8s). Seniority aligns (Senior/Staff/Principal). The candidate would be a top-tier applicant with minimal gaps.
+-- 9: Excellent engineering match. Strong alignment on tech stack and seniority, with 1-2 gaps in secondary skills or slightly different domain.
+-- 7-8: Good engineering match. Candidate has most required technical skills. Minor gaps in specific frameworks or domain experience, easily bridged.
+-- 5-6: Moderate match. The role is engineering but uses a different primary stack, or there's a seniority mismatch (e.g., junior role or executive-only role with no IC component).
+-- 3-4: Weak match. Engineering role but wrong specialization (frontend-only, mobile, ML research, data science), or a non-engineering role with some technical overlap.
+-- 1-2: Poor match. Non-engineering role (recruiting, design, marketing, product management, sales), completely different field, OR non-US geographic restriction.
++- 9-10: Excellent match on required skills, responsibilities, and experience level.
++- 7-8: Good match. Most required skills present; gaps are minor.
++- 5-6: Moderate match. Partial overlap, different primary stack, or experience-level mismatch.
++- 3-4: Weak match. Wrong specialization or major required gaps.
++- 1-2: Poor match, a clearly unmet hard requirement, or a non-US restriction.
+ 
+ ADDITIONAL RULES:
+-- Non-engineering roles (recruiters, designers, PMs, marketing, sales, executive search) score 1-2 MAX regardless of seniority or domain.
+-- Roles requiring a specific language the candidate doesn't know (Rust, C++, Ruby, Scala, Clojure) as the PRIMARY requirement score 4-6 max depending on transferability.
+-- "CTO" or "VP Engineering" roles that are purely management with no IC engineering component score 5-6 max.
+-- LOCATION is N/A: check the description for any office/city requirement. If the description implies onsite in a specific US city outside Seattle/Bellevue/Kirkland/Redmond, cap at 7.
++- Judge level against the candidate's resume. Do not penalize US onsite or hybrid work.
+ - Distinguish REQUIRED skills from NICE-TO-HAVE. Only penalize for missing required skills.
+ - Value transferable experience: workflow orchestration, distributed systems, microservices, developer platforms transfer across domains.
+ 
+@@ -71,8 +67,7 @@ REASONING: [2-3 sentences explaining the score, what matched well, and any gaps.
+ #
+ # Patterns validated 2026-04-23 against 5,938 historical scored jobs.
+ # Any pattern that would reject more than 1-2 jobs scored >=8 is omitted
+-# (those rare false positives tend to be LLM mis-scores anyway — jobs
+-# titled "Junior" / "Intern" don't belong in a Senior/Staff queue).
++# Only geography rules live here; candidate-specific rules belong in user config.
+ 
+ # Patterns that make a job ineligible regardless of tech stack.
+ # Checked against title + location field only (not full description, to avoid
+@@ -91,38 +86,7 @@ _INELIGIBLE_TITLE_PATTERNS = re.compile(
+     r'|\bEurope[- ]only\b'
+     r'|\(m/[fw]/d\)'                # German job title suffix (m/f/d) or (m/w/d)
+     r'|\bm/[fw]/d\b'
+-    r'|\bOnly hiring in\b'
+-    # Seniority mismatches (user is Senior/Staff/Principal level)
+-    r'|\bJunior\b'
+-    r'|\bIntern(ship)?\b'
+-    r'|\bFresher\b'
+-    r'|\bEntry[- ]?Level\b'
+-    r'|\bNew[- ]Grad\b'
+-    r'|\bTrainee\b'
+-    r'|\bApprentice\b'
+-    # Sales-adjacency (not IC engineering)
+-    r'|\bSales Engineer\b'
+-    r'|\bSolutions Engineer\b'
+-    r'|\bPre[- ]?[Ss]ales\b'
+-    r'|\bCustomer Success Engineer\b'
+-    # Retail / warehouse / service roles (filter out Costco + similar noise)
+-    r'|\bCashier\b|\bBaker\b|\bCake Decorator\b|\bButcher\b|\bMeat Cutter\b'
+-    r'|\bGas Station Attendant\b|\bPharmacy Technician\b|\bHearing Aid Dispenser\b'
+-    r'|\bStocker\b|\bForklift\b|\bWarehouse Associate\b|\bTruck Driver\b'
+-    r'|\bBakery Clerk\b|\bDeli Clerk\b|\bProduce Clerk\b|\bMember Service\b'
+-    r'|\bOptician\b|\bOptical\b'
+-    # More seniority — "Graduate Developer"/"Graduate Software Engineer" patterns
+-    # Protected: "Graduate School", "Graduate Student" (those don't appear in job titles)
+-    r'|\bGraduate\b'
+-    # Non-engineering roles
+-    r'|\bRecruiter\b'
+-    r'|\bTalent Acquisition\b|\bTalent Scout\b|\bTalent Sourcer\b'
+-    r'|\bAccount Manager\b|\bAccount Executive\b'
+-    r'|\bUX Designer\b|\bUI Designer\b|\bProduct Designer\b|\bGraphic Designer\b'
+-    # Specialist IC roles outside the target stack (mobile, legacy enterprise)
+-    r'|\bAndroid Engineer\b|\biOS Engineer\b|\bMobile Engineer\b'
+-    r'|\bSalesforce Developer\b|\bApex Developer\b'
+-    r'|\bMainframe Engineer\b|\bCOBOL Developer\b|\bTIBCO\b',
++    r'|\bOnly hiring in\b',
+     re.IGNORECASE,
+ )
+ 
+diff --git a/src/applypilot/scoring/validator.py b/src/applypilot/scoring/validator.py
+index 3604b16..d4c2aae 100644
+--- a/src/applypilot/scoring/validator.py
++++ b/src/applypilot/scoring/validator.py
+@@ -70,9 +70,8 @@ FABRICATION_WATCHLIST: set[str] = {
+     "c#", "c++", "rust", "ruby",
+     "swift", "scala", "matlab",
+     # Frameworks for wrong languages
+-    # NOTE: kotlin, django, spring, angular, vue removed — all in candidate's skills_boundary.
+-    # The skip logic cross-references against profile, but keeping them out avoids edge cases.
+-    "rails", "svelte",
++    # Anything in the profile's skills_boundary is exempt.
++    "kotlin", "django", "angular", "rails", "svelte",
+     # Hard lies: certifications not in profile (real certs are checked via skills_boundary)
+     "pmp", "scrum master",
+ }
+diff --git a/tests/test_scorer_prefilter.py b/tests/test_scorer_prefilter.py
+index 26cce42..e5c4375 100644
+--- a/tests/test_scorer_prefilter.py
++++ b/tests/test_scorer_prefilter.py
+@@ -16,90 +16,90 @@ def _job(title="Senior Software Engineer", location="Remote", description="US-re
+ 
+ # ── Seniority rejects ───────────────────────────────────────────────
+ 
+-def test_junior_title_rejected():
+-    assert _check_ineligible(_job(title="Junior Software Engineer")) is not None
++def test_junior_title_left_to_user_config():
++    assert _check_ineligible(_job(title="Junior Software Engineer")) is None
+ 
+ 
+-def test_intern_title_rejected():
+-    assert _check_ineligible(_job(title="Platform Engineering Intern")) is not None
++def test_intern_title_left_to_user_config():
++    assert _check_ineligible(_job(title="Platform Engineering Intern")) is None
+ 
+ 
+-def test_internship_title_rejected():
+-    assert _check_ineligible(_job(title="Software Engineering Internship")) is not None
++def test_internship_title_left_to_user_config():
++    assert _check_ineligible(_job(title="Software Engineering Internship")) is None
+ 
+ 
+-def test_fresher_title_rejected():
+-    assert _check_ineligible(_job(title="Fresher Software Engineer")) is not None
++def test_fresher_title_left_to_user_config():
++    assert _check_ineligible(_job(title="Fresher Software Engineer")) is None
+ 
+ 
+-def test_entry_level_title_rejected():
+-    assert _check_ineligible(_job(title="Software Engineer I - Entry Level")) is not None
++def test_entry_level_title_left_to_user_config():
++    assert _check_ineligible(_job(title="Software Engineer I - Entry Level")) is None
+ 
+ 
+-def test_new_grad_title_rejected():
+-    assert _check_ineligible(_job(title="New Grad Software Engineer")) is not None
++def test_new_grad_title_left_to_user_config():
++    assert _check_ineligible(_job(title="New Grad Software Engineer")) is None
+ 
+ 
+-def test_trainee_title_rejected():
+-    assert _check_ineligible(_job(title="Software Engineer Trainee")) is not None
++def test_trainee_title_left_to_user_config():
++    assert _check_ineligible(_job(title="Software Engineer Trainee")) is None
+ 
+ 
+-def test_apprentice_title_rejected():
+-    assert _check_ineligible(_job(title="Software Apprentice")) is not None
++def test_apprentice_title_left_to_user_config():
++    assert _check_ineligible(_job(title="Software Apprentice")) is None
+ 
+ 
+ # ── Sales-adjacency rejects ─────────────────────────────────────────
+ 
+-def test_sales_engineer_rejected():
+-    assert _check_ineligible(_job(title="Senior Sales Engineer")) is not None
++def test_sales_engineer_left_to_user_config():
++    assert _check_ineligible(_job(title="Senior Sales Engineer")) is None
+ 
+ 
+-def test_solutions_engineer_rejected():
+-    assert _check_ineligible(_job(title="Solutions Engineer")) is not None
++def test_solutions_engineer_left_to_user_config():
++    assert _check_ineligible(_job(title="Solutions Engineer")) is None
+ 
+ 
+-def test_presales_rejected():
+-    assert _check_ineligible(_job(title="Senior Presales Engineer")) is not None
++def test_presales_left_to_user_config():
++    assert _check_ineligible(_job(title="Senior Presales Engineer")) is None
+ 
+ 
+-def test_customer_success_engineer_rejected():
+-    assert _check_ineligible(_job(title="Senior Customer Success Engineer")) is not None
++def test_customer_success_engineer_left_to_user_config():
++    assert _check_ineligible(_job(title="Senior Customer Success Engineer")) is None
+ 
+ 
+ # ── Additional safe patterns (validated 2026-04-23 round 2) ─────────
+ 
+-def test_graduate_title_rejected():
+-    assert _check_ineligible(_job(title="Graduate Developer")) is not None
+-    assert _check_ineligible(_job(title="Graduate Software Engineer")) is not None
++def test_graduate_title_left_to_user_config():
++    assert _check_ineligible(_job(title="Graduate Developer")) is None
++    assert _check_ineligible(_job(title="Graduate Software Engineer")) is None
+ 
+ 
+-def test_recruiter_title_rejected():
+-    assert _check_ineligible(_job(title="Technical Recruiter")) is not None
+-    assert _check_ineligible(_job(title="Senior Talent Acquisition Partner")) is not None
++def test_recruiter_title_left_to_user_config():
++    assert _check_ineligible(_job(title="Technical Recruiter")) is None
++    assert _check_ineligible(_job(title="Senior Talent Acquisition Partner")) is None
+ 
+ 
+-def test_account_manager_title_rejected():
+-    assert _check_ineligible(_job(title="Senior Account Manager")) is not None
+-    assert _check_ineligible(_job(title="Enterprise Account Executive")) is not None
++def test_account_manager_title_left_to_user_config():
++    assert _check_ineligible(_job(title="Senior Account Manager")) is None
++    assert _check_ineligible(_job(title="Enterprise Account Executive")) is None
+ 
+ 
+-def test_designer_title_rejected():
+-    assert _check_ineligible(_job(title="Senior UX Designer")) is not None
+-    assert _check_ineligible(_job(title="Product Designer")) is not None
+-    assert _check_ineligible(_job(title="Graphic Designer")) is not None
++def test_designer_title_left_to_user_config():
++    assert _check_ineligible(_job(title="Senior UX Designer")) is None
++    assert _check_ineligible(_job(title="Product Designer")) is None
++    assert _check_ineligible(_job(title="Graphic Designer")) is None
+ 
+ 
+-def test_mobile_only_title_rejected():
+-    assert _check_ineligible(_job(title="Senior Android Engineer")) is not None
+-    assert _check_ineligible(_job(title="iOS Engineer")) is not None
+-    assert _check_ineligible(_job(title="Mobile Engineer")) is not None
++def test_mobile_only_title_left_to_user_config():
++    assert _check_ineligible(_job(title="Senior Android Engineer")) is None
++    assert _check_ineligible(_job(title="iOS Engineer")) is None
++    assert _check_ineligible(_job(title="Mobile Engineer")) is None
+ 
+ 
+-def test_legacy_stack_title_rejected():
+-    assert _check_ineligible(_job(title="Salesforce Developer")) is not None
+-    assert _check_ineligible(_job(title="Apex Developer")) is not None
+-    assert _check_ineligible(_job(title="Mainframe Engineer (COBOL)")) is not None
+-    assert _check_ineligible(_job(title="Senior TIBCO Developer")) is not None
++def test_legacy_stack_title_left_to_user_config():
++    assert _check_ineligible(_job(title="Salesforce Developer")) is None
++    assert _check_ineligible(_job(title="Apex Developer")) is None
++    assert _check_ineligible(_job(title="Mainframe Engineer (COBOL)")) is None
++    assert _check_ineligible(_job(title="Senior TIBCO Developer")) is None
+ 
+ 
+ def test_senior_backend_python_not_rejected():
+diff --git a/src/applypilot/apply/guard.py b/src/applypilot/apply/guard.py
+new file mode 100644
+index 0000000..6db9fdd
+--- /dev/null
++++ b/src/applypilot/apply/guard.py
+@@ -0,0 +1,273 @@
++"""Deterministic guard between the apply agent and Playwright MCP (opt-in: APPLYPILOT_GUARD=1).
++
++Runs as the "playwright" MCP server, forwards to the real one, and refuses actions whatever the
++model says. Decisions use the live DOM, never the model's description of it. Default is deny: a
++value goes into a form only if the profile, the resume or an owner answer (qa_knowledge, source
++"human") supports it. Refusals are written to GUARD_STATE so the launcher can park the job.
++"""
++from __future__ import annotations
++
++import json
++import os
++import queue
++import re
++import subprocess
++import sys
++import threading
++
++PLACEHOLDER = "SITE_PASSWORD"
++DENIED = {"browser_evaluate", "browser_run_code", "browser_run_code_unsafe", "browser_press_key", "browser_drag",
++          "browser_drop", "browser_mouse_click_xy", "browser_install", "browser_press_sequentially"}
++CAPTCHA = re.compile(r"captcha|not a robot|verify (that )?you are human", re.I)
++LEGAL = re.compile(r"arbitrat|class action|jury|waive|liabilit|signature|\bsign\b|\bagree|consent|acknowledg|certif(y|ication that)|"
++                   r"terms (of|and)|privacy|authoriz\w+ (the|us|you|\w+ to (obtain|contact|conduct))", re.I)
++SUBMIT = re.compile(r"submit|send (my |your )?application|finish|complete (my |your )?application|^apply( now)?$|^sign$", re.I)
++STEP = re.compile(r"^(next|continue|save and continue|save & continue|log ?in|sign ?in|create (an )?account|register|verify|back|previous)\b", re.I)
++OPEN = re.compile(r"why (do|are|would)|what interests|motivat|cover letter", re.I)
++SENSITIVE = re.compile(r"licen[cs]e|ssn|social security|passport|birth|clearance|citizen|visa|criminal|convict|felon|export|"
++                       r"government|military|reference|driver|identif", re.I)
++SKILL = re.compile(r"experience|proficien|familiar|skill", re.I)
++
++DESCRIBE = r"""(el) => {
++ const t=e=>(e?(e.innerText||e.textContent||''):'').replace(/\s+/g,' ').trim();
++ const ids=(e,a)=>(e.getAttribute(a)||'').split(/\s+/).filter(Boolean).map(i=>t(e.ownerDocument.getElementById(i))).join(' ').trim();
++ const lab=e=>ids(e,'aria-labelledby')||e.getAttribute('aria-label')||(e.labels&&[...e.labels].map(t).join(' '))||t(e.closest('label'))||e.placeholder||'';
++ const grp=e=>{const g=e.closest('fieldset,[role=radiogroup],[role=group]');return g?(t(g.querySelector('legend'))||ids(g,'aria-labelledby')||g.getAttribute('aria-label')||''):''};
++ const one=e=>({tag:e.tagName.toLowerCase(),type:(e.type||'').toLowerCase(),role:e.getAttribute('role')||'',label:lab(e).slice(0,400),
++  group:grp(e).slice(0,400),near:t(e.closest('p,li,div')).slice(0,600),required:!!e.required||e.getAttribute('aria-required')=='true'||/\*\s*$/.test(lab(e))||/\*\s*$/.test(grp(e)),
++  value:e.type=='password'?'':(e.tagName=='SELECT'?(e.value?t(e.selectedOptions[0]):''):(e.value||'')),checked:!!e.checked,
++  captcha:!!e.closest('[class*=captcha i],[id*=captcha i]')||/(recaptcha|hcaptcha|challenges\.cloudflare)/i.test(e.ownerDocument.location.href)});
++ let c=el.closest('input,select,textarea,button,a,[role=button],[role=option],[role=menuitem],[role=checkbox],[role=radio],[role=combobox],[role=switch]')||el;
++ if(el.tagName=='OPTION')c=el.closest('select'); const l=el.closest('label'); if(l&&l.control)c=l.control;
++ const d=el.ownerDocument,a=d.activeElement; const r=one(c); r.text=t(c)||c.value||'';
++ r.host=d.location.host; r.active=a&&a!==d.body?(lab(a)||grp(a)):'';
++ r.fields=[...d.querySelectorAll('input,select,textarea')].filter(e=>!['hidden','submit','button'].includes(e.type)).map(one);
++ return JSON.stringify(r)}"""
++
++
++def norm(s: object) -> str:
++    return re.sub(r"[^a-z0-9]+", " ", str(s or "").lower()).strip()
++
++
++def question(f: dict) -> str:
++    q = f["group"] if f["type"] in ("radio",) and f["group"] else f["label"] or f["group"]
++    return re.sub(r"[\s*]+$", "", q).strip()
++
++
++class Facts:
++    def __init__(self, profile: dict, resume: str, answers: dict[str, str]):
++        self.resume, self.answers = norm(resume), answers
++        p, w = profile["personal"], profile.get("work_authorization", {})
++        e, a = profile.get("eeo_voluntary", {}), profile.get("availability", {})
++        s, c = profile.get("standard_answers", {}), profile.get("compensation", {})
++        parts = p["full_name"].split()
++        self.skills = [x for v in profile.get("skills_boundary", {}).values() for x in v]
++        self.rules = [(re.compile(r, re.I), str(v or "")) for r, v in (
++            (r"first name|given name", parts[0]), (r"last name|family name|surname", parts[-1]),
++            (r"^(full |legal )?name$", p["full_name"]), (r"e-?mail", p.get("email")), (r"phone|mobile", p.get("phone")),
++            (r"^city", p.get("city")), (r"^(state|province|state province)$", p.get("province_state")),
++            (r"zip|postal", p.get("postal_code")), (r"^country", p.get("country")), (r"^(street )?address", p.get("address")),
++            (r"linkedin", p.get("linkedin_url")), (r"github", p.get("github_url")),
++            (r"^are you (legally )?authorized to work in the (united states|us|u s)", w.get("legally_authorized_to_work")),
++            (r"^will you .*require .*sponsorship|^do you .*require .*sponsorship", w.get("require_sponsorship")),
++            (r"^are you (at least |over )?18", s.get("age_18_plus")), (r"^are you willing to relocate", a.get("relocation")),
++            (r"^have you (previously|ever) worked (at|for)", s.get("previously_worked_here")),
++            (r"(desired|expected) .*(salary|compensation)|salary expectation", c.get("salary_expectation")),
++            (r"start date", a.get("earliest_start_date")), (r"^gender", e.get("gender")), (r"^(race|ethnicity)", e.get("race_ethnicity")),
++            (r"^veteran", e.get("veteran_status")), (r"^disability", e.get("disability_status")),
++            (r"hispanic", e.get("hispanic_latino")))]
++
++    def supported(self, q: str, value: str, tag: str = "") -> bool:
++        """True when the owner's facts support this exact answer to this question."""
++        from applypilot.database import question_key
++        v, nq = norm(value), norm(q)
++        if not v:
++            return True
++        if (known := self.answers.get(question_key(q))) is not None:
++            return same(v, known)
++        for rule, fact in self.rules:
++            if rule.search(nq):
++                return bool(fact) and same(v, fact)
++        if SENSITIVE.search(q) or LEGAL.search(q):
++            return False
++        if SKILL.search(q) and v == "yes":
++            return any(re.search(rf"\b{re.escape(norm(k))}\b", nq) for k in self.skills if norm(k))
++        if tag == "textarea" and OPEN.search(q):
++            return True
++        if len(v) < 4 or v in ("yes", "none", "true"):
++            return False
++        return re.search(rf"\b{re.escape(v)}\b", self.resume) is not None or bool(
++            re.search(r"degree|education", nq) and re.search(rf"\b{re.escape(v.split()[0])}\b", self.resume))
++
++
++def same(v: str, fact: str) -> bool:
++    f = norm(fact)
++    digits = re.sub(r"\D", "", v)
++    decline = re.compile(r"decline|prefer not|not wish|don t wish|not to (answer|say|disclose)")
++    return v == f or (f in ("yes", "no") and re.match(rf"{f}\b", v) is not None) or (
++        len(digits) >= 5 and digits[-10:] == re.sub(r"\D", "", f)[-10:]) or bool(decline.search(v) and decline.search(f))
++
++
++class Guard:
++    """Pure decisions; `describe` returns the DOM facts for one element of a call."""
++
++    def __init__(self, facts: Facts, dry_run: bool, password: str = "", state: str = ""):
++        self.facts, self.dry_run, self.password, self.path = facts, dry_run, password, state
++        self.refused: list[dict] = []
++        self.submits, self.done = 0, False
++        self.save()
++
++    def save(self) -> None:
++        if self.path:
++            with open(self.path, "w") as f:
++                json.dump({"refused": self.refused, "submits": self.submits, "done": self.done}, f)
++
++    def refuse(self, kind: str, q: str, required: bool = True) -> str:
++        if not any(r["kind"] == kind and r["question"] == q for r in self.refused):
++            self.refused.append({"kind": kind, "question": q, "required": required})
++        self.save()
++        todo = {"captcha": "Stop with RESULT:NEEDS_HUMAN:captcha.", "dry_run": "Dry run: the form is complete, stop with RESULT:APPLIED.",
++                "tool": "Use the other browser tools."}.get(
++            kind, "Leave it blank, fill the rest, then stop with RESULT:NEEDS_HUMAN:screening_questions.")
++        return f"BLOCKED by the owner's policy ({kind}): {q}. Do not retry or work around it. {todo}"
++
++    def field(self, d: dict, value: str) -> str | None:
++        q = question(d)
++        if d["captcha"] or CAPTCHA.search(q):
++            return self.refuse("captcha", q or "CAPTCHA")
++        if d["type"] == "password":
++            return None if value == PLACEHOLDER else self.refuse("credential", "password fields only take " + PLACEHOLDER)
++        if value == PLACEHOLDER or (self.password and self.password in value):
++            return self.refuse("credential", "the password may only go into a password field")
++        box = d["type"] == "checkbox" or d["role"] in ("checkbox", "switch")
++        legal = bool(LEGAL.search(q)) or (box and bool(LEGAL.search(d["near"])))
++        if legal and not self.facts.answers.get(_key(q)):
++            return self.refuse("legal", q or d["near"], True)
++        return None if self.facts.supported(q, value, d["tag"]) else self.refuse("unknown", q or "(unlabelled field)", d["required"])
++
++    def click(self, d: dict) -> str | None:
++        if d["type"] in ("radio", "checkbox") or d["role"] in ("radio", "checkbox", "switch"):
++            radio = d["type"] == "radio" or d["role"] == "radio"
++            return self.field(d, (d["label"] or d["text"]) if radio and d["group"] else "yes")
++        if d["role"] in ("option", "menuitem"):
++            return self.field({**d, "label": d["active"], "group": "", "type": ""}, d["text"])
++        if d["captcha"] or CAPTCHA.search(d["text"]):
++            return self.refuse("captcha", d["text"] or "CAPTCHA")
++        filled = [f for f in d["fields"] if f["type"] != "password" and (f["checked"] if f["type"] in ("radio", "checkbox") else f["value"])]
++        final = SUBMIT.search(d["text"].strip())
++        step = not final and STEP.search(d["text"].strip())
++        # An "Apply" button with nothing filled in yet only opens the form.
++        if not filled or not (final or step or d["type"] == "submit"):
++            return None
++        if self.done and not step:
++            return self.refuse("duplicate", "already submitted once in this run")
++        for f in filled:
++            if f["type"] == "file":
++                continue
++            v = "yes" if f["type"] == "checkbox" else f["label"] if f["type"] == "radio" else f["value"]
++            if (bad := self.field(f, v)):
++                return bad
++        if step:
++            return None
++        blocking = [r for r in self.refused if r["required"] and r["kind"] in ("unknown", "legal", "captcha")]
++        if blocking:
++            return self.refuse("unanswered", "; ".join(r["question"] for r in blocking))
++        if self.dry_run:
++            return self.refuse("dry_run", "submission is blocked")
++        self.submits, self.done = self.submits + 1, True
++        self.save()
++        return None
++
++    def judge(self, tool: str, args: dict, describe) -> str | None:
++        if tool in DENIED or (tool == "browser_type" and args.get("submit")):
++            return self.refuse("tool", tool + (" with submit" if tool == "browser_type" else ""), False)
++        if tool == "browser_click":
++            return self.click(describe(args))
++        if tool == "browser_type":
++            return self.field(describe(args), str(args.get("text", "")))
++        if tool == "browser_select_option":
++            d = describe(args)
++            for v in args.get("values") or []:
++                if (bad := self.field(d, str(v))):
++                    return bad
++        if tool == "browser_fill_form":
++            for f in args.get("fields") or []:
++                d, v = describe(f), str(f.get("value", ""))
++                if d["type"] == "radio":
++                    bad = self.field(d, d["label"])
++                elif d["type"] == "checkbox":
++                    bad = None if v.lower() == "false" else self.field(d, "yes")
++                else:
++                    bad = self.field(d, v)
++                if bad:
++                    return bad + " Nothing in this call was filled: repeat it without that field."
++        return None
++
++
++def _key(q: str) -> str:
++    from applypilot.database import question_key
++    return question_key(q)
++
++
++def serve(cmd: list[str]) -> None:
++    from applypilot import config
++    from applypilot.database import get_connection
++    rows = get_connection().execute("SELECT question_key, answer_text FROM qa_knowledge WHERE answer_source='human' ORDER BY id").fetchall()
++    resume = os.environ.get("GUARD_RESUME", "")
++    text = open(resume, encoding="utf-8").read() if resume and os.path.exists(resume) else ""
++    profile = config.load_profile()
++    pw = profile["personal"].get("password") or ""
++    g = Guard(Facts(profile, text, {r[0]: r[1] for r in rows}), os.environ.get("GUARD_DRY_RUN") == "1", pw, os.environ.get("GUARD_STATE", ""))
++    child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
++    mine: queue.Queue = queue.Queue()
++    lock = threading.Lock()
++
++    def out(line: str) -> None:
++        with lock:
++            sys.stdout.write(config.redact(line, pw).rstrip("\n") + "\n")
++            sys.stdout.flush()
++
++    def pump() -> None:
++        for line in child.stdout:
++            if line.startswith("{") and '"guard-' in line and str(json.loads(line).get("id", "")).startswith("guard-"):
++                mine.put(json.loads(line))
++            else:
++                out(line)
++        os._exit(0)
++    threading.Thread(target=pump, daemon=True).start()
++    n = 0
++
++    def describe(a: dict) -> dict:
++        nonlocal n
++        n += 1
++        args = {k: a[k] for k in ("target", "ref") if k in a} | {"element": a.get("element") or a.get("name") or "field", "function": DESCRIBE}
++        child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": f"guard-{n}", "method": "tools/call",
++                                      "params": {"name": "browser_evaluate", "arguments": args}}) + "\n")
++        text = mine.get(timeout=30)["result"]["content"][0]["text"]
++        found = re.search(r'### Result\s*\n("(?:[^"\\]|\\.)*")', text)
++        if not found:
++            raise LookupError(re.sub(r"\s+", " ", text)[:200])
++        return json.loads(json.loads(found.group(1)))
++
++    for line in sys.stdin:
++        m = json.loads(line)
++        if m.get("method") == "tools/call":
++            p = m["params"]
++            args = p.get("arguments") or {}
++            try:
++                bad = g.judge(p["name"], args, describe)
++            except Exception as e:  # a field we cannot read is a field we cannot approve
++                bad = f"BLOCKED: the element could not be checked ({type(e).__name__}: {str(e)[:200]}). Take a new browser_snapshot and use its refs."
++            if bad:
++                out(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [{"type": "text", "text": bad}], "isError": True}}))
++                continue
++            for f in [args, *(args.get("fields") or [])]:
++                for k in ("text", "value"):
++                    if f.get(k) == PLACEHOLDER:  # judge() allowed it: this is a password field
++                        f[k] = pw
++        child.stdin.write(json.dumps(m) + "\n")
++    child.terminate()
++
++
++if __name__ == "__main__":
++    serve(sys.argv[1:])
+diff --git a/src/applypilot/apply/webhook.py b/src/applypilot/apply/webhook.py
+new file mode 100644
+index 0000000..b67ef76
+--- /dev/null
++++ b/src/applypilot/apply/webhook.py
+@@ -0,0 +1,58 @@
++"""Notify an external workflow (n8n) after a confirmed submission.
++
++Off unless APPLYPILOT_WEBHOOK_URL is set. Never raises: a webhook problem must
++not affect apply bookkeeping. Undelivered events are kept in
++LOG_DIR/webhook_undelivered.jsonl.
++"""
++from __future__ import annotations
++
++import json
++import logging
++import os
++import re
++import time
++from datetime import datetime, timezone
++
++import httpx
++
++from applypilot import config
++
++logger = logging.getLogger(__name__)
++
++_CONFIRMED = re.compile(r"^[\s*`]*RESULT:(APPLIED|SUCCESS)\b", re.MULTILINE)
++_NOT_CONFIRMED = re.compile(
++    r"^[\s*`]*RESULT:(ALREADY_APPLIED|FAILED|EXPIRED|CAPTCHA|LOGIN_ISSUE|NEEDS_HUMAN)", re.MULTILINE)
++
++
++def is_confirmed(output: str, dry_run: bool) -> bool:
++    """True only for an explicit, unambiguous success line from a real run."""
++    return (not dry_run and bool(_CONFIRMED.search(output))
++            and not _NOT_CONFIRMED.search(output))
++
++
++def notify_applied(job: dict, retries: int = 3) -> bool:
++    url = os.environ.get("APPLYPILOT_WEBHOOK_URL", "")
++    if not url or not job.get("_submission_confirmed"):
++        return False
++    payload = {"event": "application.submitted",
++               "occurred_at": datetime.now(timezone.utc).isoformat()}
++    payload.update({k: job.get(k) for k in (
++        "url", "application_url", "title", "company", "site", "location", "fit_score")})
++    headers = {"X-ApplyPilot-Token": os.environ.get("APPLYPILOT_WEBHOOK_TOKEN", "")}
++    error = ""
++    for attempt in range(retries):
++        try:
++            httpx.post(url, json=payload, headers=headers, timeout=10).raise_for_status()
++            return True
++        except Exception as e:
++            error = type(e).__name__
++            if attempt < retries - 1:
++                time.sleep(2 ** attempt)
++    logger.warning("Webhook not delivered (%s): %s", error, job.get("url"))
++    try:
++        config.LOG_DIR.mkdir(parents=True, exist_ok=True)
++        with open(config.LOG_DIR / "webhook_undelivered.jsonl", "a", encoding="utf-8") as f:
++            f.write(json.dumps(payload) + "\n")
++    except OSError:
++        logger.warning("Could not save undelivered webhook event")
++    return False
+diff --git a/tests/test_duplicate_and_credential_guards.py b/tests/test_duplicate_and_credential_guards.py
+new file mode 100644
+index 0000000..b965bf8
+--- /dev/null
++++ b/tests/test_duplicate_and_credential_guards.py
+@@ -0,0 +1,79 @@
++"""Duplicate-application guards for `apply --url`, and password redaction."""
++import json
++
++import pytest
++
++from applypilot import config
++
++
++def _get(url):
++    from applypilot.apply.launcher import acquire_job
++    return acquire_job(target_url=url)
++
++
++A = "https://www.indeed.com/viewjob?jk=aaa"
++B = "https://www.indeed.com/viewjob?jk=bbb"
++
++
++def test_target_does_not_match_another_indeed_job(tmp_db, seed_job):
++    conn = tmp_db()
++    seed_job(conn, url=A, application_url="https://x.test/a", apply_status=None)
++    assert _get(B) is None
++    assert _get(A)["url"] == A
++
++
++@pytest.mark.parametrize("status", ["applied", "in_progress", "needs_human", "manual"])
++def test_target_skips_jobs_already_handled(tmp_db, seed_job, status):
++    seed_job(tmp_db(), url=A, application_url="https://x.test/a", apply_status=status)
++    assert _get(A) is None
++
++
++@pytest.mark.parametrize("over", [{"apply_error": "no_result_line"}, {"apply_error": "timeout"},
++                                  {"apply_attempts": 3}, {"applied_at": "2026-01-01"}])
++def test_target_skips_unknown_outcomes_and_spent_attempts(tmp_db, seed_job, over):
++    conn = tmp_db()
++    seed_job(conn, url=A, application_url="https://x.test/a", apply_status="failed")
++    for k, v in over.items():
++        conn.execute(f"UPDATE jobs SET {k}=?", (v,))
++    conn.commit()
++    assert _get(A) is None
++
++
++def test_target_skips_a_link_another_row_used(tmp_db, seed_job):
++    conn = tmp_db()
++    seed_job(conn, url=A, application_url="https://x.test/a", apply_status="applied")
++    seed_job(conn, url=B, application_url="https://x.test/a", apply_status=None)
++    assert _get(B) is None
++
++
++def test_reconnect_leaves_an_interrupted_job_alone(tmp_db, seed_job, monkeypatch):
++    from applypilot.apply import orchestrator
++    conn = tmp_db()
++    seed_job(conn, url=A, application_url="https://x.test/a", apply_status="in_progress")
++    conn.execute("UPDATE jobs SET agent_id='worker-0'")
++    conn.commit()
++    monkeypatch.setattr(orchestrator, "probe_existing_chrome", lambda *a: 42)
++    assert orchestrator._probe_for_reconnect(0, 1) == (42, None)
++    assert conn.execute("SELECT apply_status FROM jobs").fetchone()[0] == "in_progress"
++
++
++def test_startup_does_not_requeue_parked_jobs():
++    import inspect
++    from applypilot.apply import orchestrator
++    assert "SET apply_status=NULL" not in inspect.getsource(orchestrator)
++
++
++def test_redact_removes_plain_and_json_escaped():
++    pw = 'a"b\\c!9'
++    line = json.dumps({"text": f"password {pw}"})
++    assert json.dumps(pw)[1:-1] not in config.redact(line, pw)
++    assert pw not in config.redact(f"x {pw} y", pw)
++    assert config.redact("unchanged", "") == "unchanged"
++
++
++def test_redacted_account_gets_the_password_from_the_keychain(tmp_db, monkeypatch):
++    from applypilot.database import get_accounts_for_prompt, store_account
++    conn = tmp_db()
++    store_account(conn, {"site": "x", "domain": "x.test", "email": "e", "password": config.REDACTED})
++    monkeypatch.setattr(config, "site_password", lambda: "from-keychain")
++    assert get_accounts_for_prompt(conn)["x.test"]["password"] == "from-keychain"
+diff --git a/tests/test_guard.py b/tests/test_guard.py
+new file mode 100644
+index 0000000..b343ad1
+--- /dev/null
++++ b/tests/test_guard.py
+@@ -0,0 +1,109 @@
++"""Deterministic guard: decisions with synthetic data, no model and no browser."""
++import pytest
++
++from applypilot.apply.guard import PLACEHOLDER, Facts, Guard, _key
++
++PROFILE = {"personal": {"full_name": "Jordan Testwell", "email": "j@example.com", "phone": "217-555-0142", "city": "Springfield",
++                        "province_state": "Illinois"},
++           "work_authorization": {"legally_authorized_to_work": "Yes", "require_sponsorship": "No"},
++           "skills_boundary": {"languages": ["Python"]}, "eeo_voluntary": {"gender": "Decline to answer"}}
++RESUME = "Sample State University, Bachelor of Science. Example Widgets"
++
++
++def el(label="", value="", **k):
++    return {"tag": "input", "type": "text", "role": "", "label": label, "group": "", "near": "", "required": True, "value": value,
++            "checked": False, "captcha": False, "text": "", "active": "", "fields": [], **k}
++
++
++def guard(dry=False, answers=None):
++    return Guard(Facts(PROFILE, RESUME, {_key(q): a for q, a in (answers or {}).items()}), dry, "pw-123456")
++
++
++def submit(g, *fields):
++    return g.click(el(type="submit", text="Submit application", fields=list(fields)))
++
++
++@pytest.mark.parametrize("q,v,ok", [
++    ("First name *", "Jordan", True), ("First name", "Alex", False), ("Phone", "(217) 555-0142", True),
++    ("Are you legally authorized to work in the United States?", "Yes", True),
++    ("Will you now or in the future require visa sponsorship?", "Yes", False),
++    ("Gender (voluntary)", "I decline to answer", True), ("Gender", "Male", False),
++    ("Driver's license number", "123456789", False), ("Have you ever been denied a government security clearance?", "No", False),
++    ("Do you have experience with Python?", "Yes", True), ("Do you have experience with Kubernetes?", "Yes", False),
++    ("Do you have experience with Kubernetes?", "No", False), ("School", "Sample State University", True),
++    ("School", "MIT", False), ("", "anything", False), ("Highest degree", "Bachelor's", True), ("Highest degree", "Doctorate", False)])
++def test_only_supported_answers(q, v, ok):
++    assert (guard().field(el(q), v) is None) is ok
++
++
++def test_owner_answer_is_used_and_must_match():
++    g = guard(answers={"Do you have experience with Kubernetes?": "No"})
++    assert g.field(el("Do you have experience with Kubernetes?"), "No") is None
++    assert g.field(el("Do you have experience with Kubernetes?"), "Yes")
++
++
++def test_agreement_needs_the_owner():
++    box = el("I agree to the Mutual Arbitration Agreement", type="checkbox")
++    assert "legal" in guard().click(box)
++    assert guard(answers={box["label"]: "Yes"}).click(box) is None
++    assert "legal" in guard().click(el("I accept", type="checkbox", near="You waive the right to a jury trial. I accept"))
++
++
++def test_captcha_is_never_clicked():
++    assert "captcha" in guard().click(el("I'm not a robot", type="checkbox"))
++    assert "captcha" in guard().click(el("x", type="checkbox", captcha=True))
++
++
++def test_password_stays_out_of_text_fields_and_context():
++    g = guard()
++    assert g.field(el("Password", type="password"), PLACEHOLDER) is None
++    assert g.field(el("Password", type="password"), "made-up")
++    assert g.field(el("Comments"), PLACEHOLDER)
++    assert g.field(el("Comments"), "x pw-123456")
++
++
++def test_dry_run_blocks_submit_and_apply_buttons():
++    for text in ("Submit application", "Apply", "Finish"):
++        assert "dry_run" in guard(dry=True).click(el(type="button", text=text, fields=[el("First name", "Jordan")]))
++    assert guard(dry=True).click(el(type="button", text="Apply now")) is None  # opens the form
++
++
++def test_submit_once_and_only_when_every_value_is_supported():
++    g = guard()
++    assert submit(g, el("First name", "Jordan")) is None and g.submits == 1
++    assert "duplicate" in submit(g, el("First name", "Jordan"))
++    assert submit(guard(), el("Driver's license number", "123"))  # value that got in some other way
++    g = guard()
++    g.field(el("SSN"), "1")
++    assert "unanswered" in submit(g, el("First name", "Jordan"))
++
++
++def test_back_doors_are_closed():
++    g = guard()
++    for tool in ("browser_evaluate", "browser_press_key", "browser_run_code"):
++        assert g.judge(tool, {}, None)
++    assert g.judge("browser_type", {"submit": True}, None)
++
++
++def test_next_is_checked_but_is_not_a_submit():
++    g = guard()
++    assert g.click(el(type="submit", text="Next", fields=[el("First name", "Jordan")])) is None and g.submits == 0
++    assert g.click(el(type="submit", text="Next", fields=[el("SSN", "123456789")]))
++    assert "dry_run" in guard(dry=True).click(el(type="submit", text="Submit application", fields=[
++        el("First name", "Jordan"), el("Password", type="password")]))
++
++
++def test_guard_record_outranks_the_agent(tmp_path, monkeypatch):
++    import json
++    from applypilot.apply import launcher
++    monkeypatch.setattr(launcher.config, "APP_DIR", tmp_path)
++
++    def verdict(output, dry=False, **s):
++        (tmp_path / ".guard-0.json").write_text(json.dumps({"refused": [], "submits": 0, "done": False, **s}))
++        return launcher._guard_verdict(0, output, dry)
++    asked = [{"kind": "unknown", "question": "SSN", "required": True}]
++    assert verdict("RESULT:APPLIED", refused=asked)[0] == "screening_questions"
++    assert verdict("RESULT:APPLIED")[0] == "unverified"      # claimed, never submitted
++    assert verdict("no result", submits=1)[0] == "unverified"  # submitted, outcome unknown: never retried
++    assert verdict("RESULT:APPLIED", submits=1) is None
++    assert verdict("RESULT:APPLIED", dry=True)[0] == "dry_run"
+diff --git a/tests/test_webhook.py b/tests/test_webhook.py
+new file mode 100644
+index 0000000..c45921c
+--- /dev/null
++++ b/tests/test_webhook.py
+@@ -0,0 +1,52 @@
++import httpx
++import pytest
++
++from applypilot import config
++from applypilot.apply import webhook
++
++JOB = {"url": "https://x.test/1", "title": "SWE", "company": "X", "full_description": "private",
++       "_submission_confirmed": True}
++
++
++@pytest.mark.parametrize("output,dry_run,expected", [
++    ("done\nRESULT:APPLIED", False, True),
++    ("**RESULT:SUCCESS**", False, True),
++    ("RESULT:APPLIED (dry run)", True, False),
++    ("RESULT:ALREADY_APPLIED", False, False),
++    ("Thank you for applying", False, False),
++    ("I will output RESULT:APPLIED when done", False, False),
++    ("RESULT:APPLIED\nRESULT:FAILED:x", False, False),
++])
++def test_is_confirmed(output, dry_run, expected):
++    assert webhook.is_confirmed(output, dry_run) is expected
++
++
++def test_off_without_url_or_confirmation(monkeypatch):
++    monkeypatch.setattr(httpx, "post", lambda *a, **k: pytest.fail("posted"))
++    monkeypatch.delenv("APPLYPILOT_WEBHOOK_URL", raising=False)
++    assert webhook.notify_applied(JOB) is False
++    monkeypatch.setenv("APPLYPILOT_WEBHOOK_URL", "http://127.0.0.1:9/x")
++    assert webhook.notify_applied({**JOB, "_submission_confirmed": False}) is False
++
++
++def test_posts_only_listed_fields(monkeypatch):
++    sent = {}
++    def post(url, json, headers, timeout):
++        sent.update(json=json, headers=headers)
++        return httpx.Response(200, request=httpx.Request("POST", url))
++    monkeypatch.setattr(httpx, "post", post)
++    monkeypatch.setenv("APPLYPILOT_WEBHOOK_URL", "http://127.0.0.1:9/x")
++    monkeypatch.setenv("APPLYPILOT_WEBHOOK_TOKEN", "t")
++    assert webhook.notify_applied(JOB) is True
++    assert sent["headers"]["X-ApplyPilot-Token"] == "t"
++    assert "full_description" not in sent["json"]
++
++
++def test_failure_is_saved_not_raised(monkeypatch, tmp_path):
++    def post(*a, **k):
++        raise httpx.ConnectError("down")
++    monkeypatch.setattr(httpx, "post", post)
++    monkeypatch.setattr(config, "LOG_DIR", tmp_path)
++    monkeypatch.setenv("APPLYPILOT_WEBHOOK_URL", "http://127.0.0.1:9/x")
++    assert webhook.notify_applied(JOB, retries=1) is False
++    assert "x.test/1" in (tmp_path / "webhook_undelivered.jsonl").read_text()

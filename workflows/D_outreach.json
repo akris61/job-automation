@@ -1,0 +1,744 @@
+{
+  "name": "D Outreach drafts (never sends)",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": true
+  },
+  "nodes": [
+    {
+      "id": "outreach-form",
+      "name": "Outreach form",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "formTitle": "Preview recruiter outreach (saves no drafts)",
+        "authentication": "n8nUserAuth",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "url",
+              "requiredField": true
+            }
+          ]
+        },
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "webhookId": "outreach-form"
+    },
+    {
+      "id": "find-recruiters",
+      "name": "Find recruiters",
+      "type": "n8n-nodes-base.hunter",
+      "typeVersion": 1,
+      "position": [
+        1240,
+        100
+      ],
+      "parameters": {
+        "operation": "domainSearch",
+        "domain": "={{ $json.domain }}",
+        "onlyEmails": true,
+        "returnAll": false,
+        "limit": 10,
+        "filters": {
+          "department": [
+            "hr"
+          ]
+        }
+      },
+      "credentials": {
+        "hunterApi": {
+          "name": "Hunter account"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "keep-verified-contacts",
+      "name": "Keep verified contacts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const max=$('Job').first().json.max, rec=/recruit|talent|\\bsourcer/i;\nreturn $input.all().map(i=>i.json).filter(j=>j.value&&j.verification&&j.verification.status==='valid'&&/recruit|talent|\\bsourcer|people|human|\\bhr\\b|hiring/i.test(j.position||''))\n .sort((a,b)=>rec.test(b.position)-rec.test(a.position)).slice(0,max)\n .map(j=>({json:{to:j.value,first:j.first_name||'',position:j.position||'',status:'valid',source:'hunter'}}));"
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "save-gmail-draft",
+      "name": "Save Gmail draft",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        3640,
+        100
+      ],
+      "parameters": {
+        "resource": "draft",
+        "operation": "create",
+        "subject": "={{ $json.subject }}",
+        "emailType": "text",
+        "message": "={{ $json.message }}",
+        "options": {
+          "sendTo": "={{ $json.to }}"
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "name": "Gmail account"
+        }
+      },
+      "webhookId": "22db06b3-a812-4c88-a51c-206714c4a1c2"
+    },
+    {
+      "id": "after-submission",
+      "name": "After confirmed submission",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        220
+      ],
+      "parameters": {
+        "inputSource": "workflowInputs",
+        "workflowInputs": {
+          "values": [
+            {
+              "name": "url",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "context-preview",
+      "name": "Preview context",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8002/outreach/context",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({url: $json.url, preview: true}) }}",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Header Auth account"
+        }
+      }
+    },
+    {
+      "id": "context-confirmed",
+      "name": "Confirmed context",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        220
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8002/outreach/context",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({url: $json.url, preview: false}) }}",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Header Auth account"
+        }
+      }
+    },
+    {
+      "id": "job",
+      "name": "Job",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        100
+      ],
+      "parameters": {
+        "jsCode": "return [{json:$input.first().json}];"
+      }
+    },
+    {
+      "id": "has-domain",
+      "name": "Has company domain",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        640,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "1",
+              "leftValue": "={{ $json.domain }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "exa-site",
+      "name": "Exa company site",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        840,
+        220
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://mcp.exa.ai/mcp",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "exaMcpOAuth2Api",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json, text/event-stream"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ jsonrpc:'2.0', id:1, method:'tools/call', params:{ name:'web_search_exa', arguments:{ query:'official website homepage of the company '+$json.company+', which posted this job: '+$json.about, objective:'the official website of exactly this company, not job boards, profiles or companies with similar names', numResults:8 } } } ) }}",
+        "options": {
+          "timeout": 60000,
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "credentials": {
+        "exaMcpOAuth2Api": {
+          "name": "Exa account"
+        }
+      }
+    },
+    {
+      "id": "domain",
+      "name": "Domain",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Domain from the application link, or from Exa only when the site name equals the company name.\nconst job=$('Job').first().json;\nif(job.domain) return [{json:{domain:job.domain}}];\nconst w=(job.company||'').toLowerCase().split(/[^a-z0-9]+/).filter(x=>x&&!/^(inc|llc|ltd|corp|the|group|company)$/.test(x));\nconst names=new Set([w[0],w.join(''),w.join('-')].filter(x=>x&&x.length>2));\nfor(const m of $input.first().json.data.matchAll(/URL: https?:\\/\\/([^\\/\\s\\\\]+)/g)){\n const d=m[1].toLowerCase().replace(/^www\\./,'').split('.').slice(-2).join('.');\n if(names.has(d.split('.')[0])) return [{json:{domain:d}}];\n}\nreturn [];"
+      }
+    },
+    {
+      "id": "found-any",
+      "name": "Hunter found any",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1640,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "1",
+              "leftValue": "={{ $json.to }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "exa-people",
+      "name": "Exa recruiters",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1840,
+        260
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://mcp.exa.ai/mcp",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "exaMcpOAuth2Api",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json, text/event-stream"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ jsonrpc:'2.0', id:1, method:'tools/call', params:{ name:'web_search_exa', arguments:{ query:'category:people recruiter or talent acquisition currently working at '+$('Job').first().json.company, objective:'LinkedIn profiles of people who recruit for '+$('Job').first().json.company+' now', numResults:8 } } } ) }}",
+        "options": {
+          "timeout": 60000,
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "credentials": {
+        "exaMcpOAuth2Api": {
+          "name": "Exa account"
+        }
+      },
+      "notes": "Runs only when Hunter found no suitable verified contact",
+      "executeOnce": true
+    },
+    {
+      "id": "parse-people",
+      "name": "Current recruiters only",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2040,
+        260
+      ],
+      "parameters": {
+        "jsCode": "// Keep people with a full name whose CURRENT role at this company is a recruiting or HR role.\nconst job=$('Job').first().json, key=(job.company||'').toLowerCase().split(/[^a-z0-9]+/).filter(w=>w.length>2&&!/^(inc|llc|ltd|corp|the|group|company)$/.test(w))[0];\nconst raw=$input.first().json.data||''; let text='';\nfor(const l of raw.split('\\n')){const s=l.replace(/^data: /,'');try{const r=JSON.parse(s);text+=(r.result?.content||[]).map(c=>c.text||'').join('\\n');}catch(e){}}\nconst roles=/recruit|talent|sourc|people (ops|operations|partner|team)|head of people|human resources|\\bhr\\b/i, out=[];\nfor(const b of text.split(/\\n---\\n/)){\n const name=(b.match(/Title: (.+)/)||[])[1]||'', parts=name.trim().split(/\\s+/);\n if(!key||parts.length<2||parts.some(p=>/^.\\.?$/.test(p))||!/linkedin\\.com\\/in\\//.test(b)) continue;\n let group='', role='';\n for(const l of b.split('\\n')){\n  const h=l.match(/^### \\[(.+?)\\]/); if(h) group=h[1];\n  else if(/^### /.test(l)) group='';\n  if(!/\\(Current\\)/.test(l)||!roles.test(l)) continue;\n  const m=l.match(/^#{3,4} (.+?)(?: - \\[(.+?)\\].*)? \\(Current\\)/); if(!m) continue;\n  if((m[2]||group).toLowerCase().split(/[^a-z0-9]+/).includes(key)){role=m[1].trim();break;}\n }\n if(role) out.push({json:{first:parts[0],last:parts[parts.length-1],position:role,domain:$('Domain').first().json.domain}});\n}\nreturn out.slice(0,job.max);"
+      }
+    },
+    {
+      "id": "find-email",
+      "name": "Hunter email finder",
+      "type": "n8n-nodes-base.hunter",
+      "typeVersion": 1,
+      "position": [
+        2240,
+        260
+      ],
+      "parameters": {
+        "operation": "emailFinder",
+        "domain": "={{ $json.domain }}",
+        "firstname": "={{ $json.first }}",
+        "lastname": "={{ $json.last }}"
+      },
+      "credentials": {
+        "hunterApi": {
+          "name": "Hunter account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "only-found",
+      "name": "Emails found",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2440,
+        260
+      ],
+      "parameters": {
+        "jsCode": "const p=$('Current recruiters only').all();\nreturn $input.all().map((i,n)=>({j:i.json,p:p[n]?.json})).filter(x=>x.j.email&&x.p).map(x=>({json:{...x.p,to:x.j.email}}));"
+      }
+    },
+    {
+      "id": "verify-email",
+      "name": "Hunter verify",
+      "type": "n8n-nodes-base.hunter",
+      "typeVersion": 1,
+      "position": [
+        2640,
+        260
+      ],
+      "parameters": {
+        "operation": "emailVerifier",
+        "email": "={{ $json.to }}"
+      },
+      "credentials": {
+        "hunterApi": {
+          "name": "Hunter account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "only-valid",
+      "name": "Valid only",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2840,
+        260
+      ],
+      "parameters": {
+        "jsCode": "const p=$('Emails found').all();\nreturn $input.all().map((i,n)=>({v:i.json,p:p[n]?.json})).filter(x=>x.p&&(x.v.status==='valid'||x.v.result==='deliverable')&&(!x.v.email||x.v.email===x.p.to)).map(x=>({json:{to:x.p.to,first:x.p.first,position:x.p.position,status:'valid',source:'exa+hunter'}}));"
+      }
+    },
+    {
+      "id": "collect",
+      "name": "Collect contacts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3040,
+        100
+      ],
+      "parameters": {
+        "jsCode": "return [{json:{contacts:$input.all().map(i=>i.json)}}];"
+      }
+    },
+    {
+      "id": "write-messages",
+      "name": "Write messages",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3240,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8002/outreach/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({url: $('Job').first().json.url, preview: $('Job').first().json.preview, contacts: $json.contacts}) }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Header Auth account"
+        }
+      }
+    },
+    {
+      "id": "confirmed-only",
+      "name": "Confirmed submission only",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3440,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "1",
+              "leftValue": "={{ $('Job').first().json.preview }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Find recruiters": {
+      "main": [
+        [
+          {
+            "node": "Keep verified contacts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Outreach form": {
+      "main": [
+        [
+          {
+            "node": "Preview context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "After confirmed submission": {
+      "main": [
+        [
+          {
+            "node": "Confirmed context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preview context": {
+      "main": [
+        [
+          {
+            "node": "Job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirmed context": {
+      "main": [
+        [
+          {
+            "node": "Job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Job": {
+      "main": [
+        [
+          {
+            "node": "Has company domain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has company domain": {
+      "main": [
+        [
+          {
+            "node": "Domain",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Exa company site",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Exa company site": {
+      "main": [
+        [
+          {
+            "node": "Domain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Domain": {
+      "main": [
+        [
+          {
+            "node": "Find recruiters",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Keep verified contacts": {
+      "main": [
+        [
+          {
+            "node": "Hunter found any",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hunter found any": {
+      "main": [
+        [
+          {
+            "node": "Collect contacts",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Exa recruiters",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Exa recruiters": {
+      "main": [
+        [
+          {
+            "node": "Current recruiters only",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Current recruiters only": {
+      "main": [
+        [
+          {
+            "node": "Hunter email finder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hunter email finder": {
+      "main": [
+        [
+          {
+            "node": "Emails found",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Emails found": {
+      "main": [
+        [
+          {
+            "node": "Hunter verify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hunter verify": {
+      "main": [
+        [
+          {
+            "node": "Valid only",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid only": {
+      "main": [
+        [
+          {
+            "node": "Collect contacts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collect contacts": {
+      "main": [
+        [
+          {
+            "node": "Write messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write messages": {
+      "main": [
+        [
+          {
+            "node": "Confirmed submission only",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirmed submission only": {
+      "main": [
+        [
+          {
+            "node": "Save Gmail draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

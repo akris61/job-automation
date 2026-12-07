@@ -1,0 +1,7 @@
+# Stated facts only, used when scoring jobs. Skills and experience come from your base resume.
+graduation: "May 2027"
+degree: "B.S. Computer Science (undergraduate), Example University"
+seeking: "full-time roles starting in 2027"
+# Citizenship, sponsorship, clearance and relocation are never assumed; see UNKNOWN in bridge/matching.py.
+citizenship: "U.S. citizen; no sponsorship needed"
+relocation: "open to any US location"

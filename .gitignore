@@ -1,0 +1,25 @@
+# Personal data, secrets and logs never go into git
+.env*
+!.env.example
+data/
+logs/
+resumes/
+n8n/
+profile.json
+*.db
+*.sqlite*
+*.pem
+*.key
+# Your own config (setup.sh copies the *.example.yaml files)
+config/applicant.yaml
+config/candidate.yaml
+config/settings.yaml
+config/resumes.yaml
+# Private notes
+PROJECT_STATUS.md
+# Cloned by scripts/setup.sh
+ApplyPilot/
+Resume-Matcher/
+.ruff_cache/
+__pycache__/
+.DS_Store

@@ -1,0 +1,807 @@
+"""Workday applications in the visible apply Chrome: fill every step of the wizard and stop on Review. Never clicks Submit.
+
+  workday.py fill URL [create-account] [recheck]
+
+URL is the job's url or its Workday link. The job must be approved in the review queue, not applied to, and not a duplicate.
+Answers come from the same places as autoapply.py: profile.json, the owner's qa_knowledge rows (answers.plan) and ~/.job-apply
+(work history and education, limited to the employers and school on the approved resume). Sign-in uses the Keychain site
+login; anything the page still wants (no account, an email code, a CAPTCHA) and every required question without a saved
+answer pauses the run in the same window until the owner has dealt with it. "create-account" (the owner's per-run choice)
+creates the employer's account and ticks its terms box. Written for this project; the reference repos were read, not copied.
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import time
+from datetime import date
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import answers  # noqa: E402
+import applicant  # noqa: E402
+import autoapply  # noqa: E402
+import bridge as b  # noqa: E402
+import sources as s  # noqa: E402
+
+OUT = autoapply.SHOTS
+PAUSE_LIMIT = 30 * 60
+MONTHS = "January February March April May June July August September October November December".split()
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+# ---- job and owner data ------------------------------------------------------
+
+def find_job(url: str) -> dict:
+    row = b.conn().execute("SELECT * FROM jobs WHERE url=? OR application_url=?", (url, url)).fetchone()
+    if not row:
+        raise b.BridgeError("job not found")
+    job = dict(row)
+    a = s.ats(b.apply_url(job) or "")
+    if not a or a[0] != "workday":
+        raise b.BridgeError("not a Workday posting")
+    q = b.conn().execute("SELECT status, pdf_path FROM review_queue WHERE url=?", (job["url"],)).fetchone()
+    if not q or q["status"] != "approved":
+        raise b.BridgeError("not approved by the owner")
+    if job["apply_status"] not in (None, "manual"):
+        raise b.BridgeError(f"already {job['apply_status']}")
+    if other := b.duplicate_of(job):
+        raise b.BridgeError(f"duplicate of {other}")
+    b.require_usable(job)
+    job["resume_pdf"] = q["pdf_path"]
+    return job
+
+
+def history() -> dict:
+    """Work and education as the approved resume shows them: its employers and its school only."""
+    src = Path.home() / ".job-apply/profile.json"  # optional: the Job Apply plugin's profile holds work history and education
+    ap = json.loads((Path(b.os.environ["APPLYPILOT_DIR"]) / "profile.json").read_text())
+    if not src.exists():
+        per = ap.get("personal", {})
+        return {"work": [], "edu": [], "links": {"linkedin": per.get("linkedin_url"), "github": per.get("github_url")}}
+    p = json.loads(src.read_text())["profile"]
+    keep = ap["resume_facts"]
+    work = [w for w in p["workHistory"] if w["company"] in keep["preserved_companies"]]
+    edu = [e for e in p["education"] if e["school"] == keep["preserved_school"] and e["degree"].startswith("Bachelor")]
+    # Workday rejects https://linkedin.com/in/x as "Invalid LinkedIn URL"; it takes the www form (Brambles, 2026-12-02)
+    li = re.search(r"linkedin\.com/in/([^/?#\s]+)", p.get("linkedInUrl") or "")
+    return {"work": work, "edu": edu, "links": {"linkedin": f"https://www.linkedin.com/in/{li.group(1)}" if li else None, "github": p.get("githubUrl")}}
+
+
+def password() -> str:
+    """SITE_LOGIN_PASSWORD from .env, else the macOS Keychain item job-automation/site-login."""
+    if b.os.environ.get("SITE_LOGIN_PASSWORD"):
+        return b.os.environ["SITE_LOGIN_PASSWORD"]
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-s", "job-automation", "-a", "site-login", "-w"], capture_output=True, text=True, timeout=20)
+    except FileNotFoundError:  # not a Mac
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+# ---- page helpers --------------------------------------------------------------
+
+def aid(page, a: str):
+    return page.locator(f'[data-automation-id="{a}"]')
+
+
+def shown(loc) -> bool:
+    try:
+        return loc.count() > 0 and loc.first.is_visible()
+    except Exception:
+        return False
+
+
+def settle(page, ms: int = 600):
+    for _ in range(40):
+        if not page.locator('[data-automation-id="loadingSpinner"], [data-automation-id="wd-LoadingPanel"]').count():
+            break
+        page.wait_for_timeout(250)
+    page.wait_for_timeout(ms)
+
+
+def step(page) -> str:
+    """The wizard step on screen: 'sign in', the active progress-bar label, or 'job page'."""
+    if shown(aid(page, "signInContent")) or shown(aid(page, "createAccountSubmitButton")) or shown(aid(page, "signInSubmitButton")):
+        return "sign in"
+    el = aid(page, "progressBarActiveStep")
+    if shown(el):
+        t = re.sub(r"\s+", " ", el.first.inner_text()).strip()
+        t = re.sub(r"^(?:current step )?\d+ of \d+\s*", "", t, flags=re.I) or t
+        # some tenants make sign-in a wizard step ("Create Account/Sign In", Thinkbrg) and its label shows before the form
+        return "sign in" if re.search(r"sign.?in|create account", t, re.I) else t
+    return "job page"
+
+
+def wait_human(page, why: str, done) -> bool:
+    """Leave the window to the owner until done(page) holds. Prints one PAUSE line and the page it is on."""
+    log(f"PAUSE: {why}. Waiting in the open Chrome window (up to {PAUSE_LIMIT // 60} min).")
+    page.bring_to_front()
+    end = time.time() + PAUSE_LIMIT
+    while time.time() < end:
+        page.wait_for_timeout(2000)
+        try:
+            if done(page):
+                log("RESUMED")
+                settle(page, 1000)
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def errors(page) -> list[str]:
+    out = []
+    for sel in ('[data-automation-id="errorMessage"]', '[data-automation-id="errorHeading"]', '[data-automation-id="inputAlert"]', '[role=alert]'):
+        for e in page.locator(sel).all():
+            try:
+                # role=alert also carries "<file> successfully uploaded" (2026-12-02): not an error
+                if e.is_visible() and (t := re.sub(r"\s+", " ", e.inner_text()).strip()) and not re.search(r"successfully uploaded", t, re.I):
+                    out.append(t[:160])
+            except Exception:
+                pass
+    return list(dict.fromkeys(out))
+
+
+# ---- opening the form and signing in ----------------------------------------------
+
+def open_form(page, url: str):
+    page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    settle(page, 2500)
+    for a in ("adventureButton", "applyManually"):
+        if shown(aid(page, a)):
+            aid(page, a).first.click()
+            settle(page, 2500)
+    cont = page.get_by_role("button", name=re.compile(r"continue application", re.I))
+    if shown(cont):
+        cont.first.click()
+        settle(page, 2500)
+
+
+def click_through(page, a: str):
+    """Workday lays a transparent click_filter over some buttons; a click on the button itself is swallowed."""
+    btn = aid(page, a).first
+    bb = btn.bounding_box()
+    # the filter is not always the button's sibling (Thinkbrg, 2026-12-02): take whichever one covers the button
+    for cf in page.locator('[data-automation-id="click_filter"]').all():
+        fb = cf.bounding_box()
+        if bb and fb and abs(fb["x"] - bb["x"]) < 4 and abs(fb["y"] - bb["y"]) < 4:
+            cf.click(force=True)
+            return
+    btn.click(force=True)
+
+
+def sign_in(page, email: str, create: bool) -> str | None:
+    """Returns None when signed in, otherwise the reason the owner must act."""
+    pw = password()
+    if not pw:
+        return "no site-login password (SITE_LOGIN_PASSWORD or Keychain)"
+    for _ in range(20):  # the sign-in step's label can show before its form (Thinkbrg)
+        if shown(aid(page, "createAccountSubmitButton")) or shown(aid(page, "signInSubmitButton")) or shown(aid(page, "signInLink")):
+            break
+        page.wait_for_timeout(500)
+    if create and shown(aid(page, "createAccountSubmitButton")):
+        aid(page, "email").first.fill(email)
+        aid(page, "password").first.fill(pw)
+        aid(page, "verifyPassword").first.fill(pw)
+        if aid(page, "createAccountCheckbox").count():  # Brambles has a terms box; Thinkbrg has none
+            box = aid(page, "createAccountCheckbox").first
+            if not box.is_checked():
+                box.check(force=True)
+            if not box.is_checked():
+                return "terms checkbox did not tick"
+        click_through(page, "createAccountSubmitButton")
+    else:
+        if shown(aid(page, "signInLink")) and not shown(aid(page, "signInSubmitButton")):
+            aid(page, "signInLink").first.click()
+            settle(page, 1200)
+        if not shown(aid(page, "signInSubmitButton")):
+            return "no sign-in form"
+        aid(page, "email").first.fill(email)
+        aid(page, "password").first.fill(pw)
+        click_through(page, "signInSubmitButton")
+    for _ in range(30):
+        page.wait_for_timeout(700)
+        if step(page) != "sign in":
+            return None
+        if errs := errors(page):
+            return "; ".join(errs)[:200].replace(pw, "[redacted]")
+    body = page.inner_text("body")
+    if re.search(r"verify your (?:email|account)|verification (?:code|email)|check your email", body, re.I):
+        return "email verification"
+    return "still on the sign-in page"
+
+
+# ---- reading fields --------------------------------------------------------------------
+
+SCAN = r"""(scope) => {
+  const root = scope ? document.querySelector(`[data-wd-scope="${scope}"]`) : document;
+  const vis = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+  const txt = e => (e ? e.innerText : '').replace(/\s+/g, ' ').trim();
+  const out = [];
+  let n = 0;
+  for (const w of root.querySelectorAll('[data-automation-id^="formField-"]')) {
+    if (!vis(w) || w.parentElement.closest('[data-automation-id^="formField-"]')) continue;
+    const id = w.getAttribute('data-wd-i') || ('f' + (Date.now() % 1e7) + '_' + (n++));  // stable across scans
+    w.setAttribute('data-wd-i', id);
+    const lab = w.querySelector('label, legend') || (w.getAttribute('aria-labelledby') && document.getElementById(w.getAttribute('aria-labelledby')));
+    let label = txt(lab);
+    if (!label) { const fs = w.closest('fieldset'); label = txt(fs && fs.querySelector('legend')); }
+    const required = /\*\s*$/.test(label) || !!w.querySelector('[aria-required=true], [required]');
+    label = label.replace(/\s*\*\s*$/, '');
+    let widget = 'text', value = '', options = [];
+    const radios = [...w.querySelectorAll('input[type=radio]')], checks = [...w.querySelectorAll('input[type=checkbox]')];
+    const listbtn = w.querySelector('button[aria-haspopup=listbox]');
+    if (w.querySelector('[data-automation-id=multiselectInputContainer], [data-automation-id=searchBox]')) {
+      widget = 'multi'; value = [...w.querySelectorAll('[data-automation-id=selectedItem]')].map(txt).join(' | ');
+    } else if (listbtn) { widget = 'list'; value = txt(listbtn); if (/^select one$/i.test(value)) value = ''; }
+    else if (radios.length) {
+      widget = 'radio';
+      options = radios.map(r => txt(document.querySelector(`label[for="${r.id}"]`)) || r.value);
+      const c = radios.find(r => r.checked); value = c ? (txt(document.querySelector(`label[for="${c.id}"]`)) || c.value) : '';
+    } else if (w.querySelector('[data-automation-id=dateSectionMonth-input], [data-automation-id=dateSectionYear-input]')) {
+      widget = 'date'; value = [...w.querySelectorAll('[data-automation-id^=dateSection][data-automation-id$=-input]')].map(i => i.value).join('/');
+      if (!value.replace(/\D/g, '')) value = '';
+    } else if (checks.length === 1 && !w.querySelector('input:not([type=checkbox]), textarea')) {
+      widget = 'check'; value = checks[0].checked ? 'checked' : '';
+      if (!label) label = txt(document.querySelector(`label[for="${checks[0].id}"]`)) || txt(w);
+    } else if (checks.length > 1) {
+      widget = 'checks'; options = checks.map(c => txt(document.querySelector(`label[for="${c.id}"]`)));
+      value = checks.filter(c => c.checked).map(c => txt(document.querySelector(`label[for="${c.id}"]`))).join(' | ');
+    } else if (w.querySelector('input[type=file]')) { widget = 'file'; }
+    else { const i = w.querySelector('textarea, input:not([type=hidden])'); value = i ? i.value : ''; if (i && i.disabled) widget = 'readonly'; }
+    out.push({id, aid: w.getAttribute('data-automation-id'), label, required, widget, value: value.trim(), options});
+  }
+  return out;
+}"""
+
+
+def scan(page, scope: str | None = None) -> list[dict]:
+    return page.evaluate(SCAN, scope)
+
+
+def box(page, f: dict):
+    return page.locator(f'[data-wd-i="{f["id"]}"]').first
+
+
+def norm(t: str) -> str:
+    return re.sub(r"[^a-z0-9+]+", " ", (t or "").lower()).strip()
+
+
+def pick(options: list[str], want: str) -> str | None:
+    """Exact, then case/punctuation-insensitive, then a single option that starts with the wanted text."""
+    if want in options:
+        return want
+    m = [o for o in options if norm(o) == norm(want)]
+    if len(m) == 1:
+        return m[0]
+    m = [o for o in options if norm(o).startswith(norm(want))]
+    return m[0] if len(m) == 1 else None
+
+
+def list_options(page, f: dict) -> list[str]:
+    btn = box(page, f).locator("button[aria-haspopup=listbox]").first
+    btn.click()
+    page.locator('[role=listbox] [role=option], [data-automation-id="promptOption"]').first.wait_for(timeout=5000)
+    opts = [re.sub(r"\s+", " ", t).strip() for t in page.locator('[role=listbox] [role=option]').all_inner_texts()]
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    return [o for o in opts if o and not re.fullmatch(r"select one", o, re.I)]
+
+
+# ---- writing fields ----------------------------------------------------------------------
+
+def set_text(page, f: dict, value: str) -> bool:
+    el = box(page, f).locator("textarea, input:not([type=hidden]):not([type=checkbox]):not([type=radio])").first
+    el.click()
+    el.fill(value)
+    el.press("Tab")
+    page.wait_for_timeout(150)
+    return el.input_value().strip() == value.strip()
+
+
+def set_list(page, f: dict, value: str) -> bool:
+    btn = box(page, f).locator("button[aria-haspopup=listbox]").first
+    btn.click()
+    opts = page.locator('[role=listbox] [role=option]')
+    opts.first.wait_for(timeout=5000)
+    texts = [re.sub(r"\s+", " ", t).strip() for t in opts.all_inner_texts()]
+    want = pick(texts, value)
+    if not want:
+        page.keyboard.press("Escape")
+        return False
+    opts.nth(texts.index(want)).click()
+    for _ in range(10):  # the button text updates late; one early read flagged a correct "Mobile" (2026-12-02)
+        page.wait_for_timeout(300)
+        if norm(want) in norm(btn.inner_text()):
+            return True
+    from vendor import wa_widgets  # workday-autofill's dropdown handler as the second try
+    return wa_widgets.select_button_dropdown(page, f["aid"], want)[0] and norm(want) in norm(btn.inner_text())
+
+
+def set_multi(page, f: dict, value: str) -> bool:
+    """Typeahead: type, Enter, choose the matching leaf. 'A > B' walks a hierarchy."""
+    w = box(page, f)
+    levels = [x.strip() for x in value.split(">")]
+    inp = w.locator('[data-automation-id="searchBox"], input').first
+    inp.evaluate("e => { e.scrollIntoView({block: 'center'}); e.focus(); }")  # a click can land on a menu left open
+    if len(levels) == 1:
+        inp.fill(levels[0])
+        inp.press("Enter")
+    page.wait_for_timeout(1200)
+    for lv in levels:
+        opts = page.locator('[data-automation-id="promptOption"], [data-automation-id="promptLeafNode"], [data-automation-id="menuItem"]')
+        texts = [re.sub(r"\s+", " ", t).strip() for t in opts.all_inner_texts()]
+        want = pick(texts, lv)
+        if not want:
+            page.keyboard.press("Escape")
+            return False
+        opts.nth(texts.index(want)).click()
+        page.wait_for_timeout(900)
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(300)
+    got = " | ".join(w.locator('[data-automation-id="selectedItem"]').all_inner_texts())
+    return norm(levels[-1])[:12] in norm(got)
+
+
+def set_radio(page, f: dict, value: str) -> bool:
+    w = box(page, f)
+    want = pick(f["options"], value)
+    if not want:
+        return False
+    for r in w.locator("input[type=radio]").all():
+        lab = page.locator(f'label[for="{r.get_attribute("id")}"]').first
+        if re.sub(r"\s+", " ", lab.inner_text()).strip() == want:
+            # Workday ignores some clicks on these radios (label or input, varies by load): try each way, then read it back (2026-12-02)
+            for how in (lambda: r.check(force=True, timeout=2000), lambda: r.evaluate("e => e.click()"), lambda: lab.click(force=True)):
+                try:
+                    how()
+                except Exception:
+                    pass
+                page.wait_for_timeout(400)
+                if r.is_checked():
+                    return True
+            return False
+    return False
+
+
+def set_checks(page, f: dict, value: str) -> bool:
+    """One box of a checkbox group (e.g. disability status). Workday ignores some clicks: try the input, its label, a forced click."""
+    want = pick(f["options"], value)
+    if not want:
+        return False
+    lab = box(page, f).locator("label").filter(has_text=re.compile(rf"^\s*{re.escape(want)}\s*$")).first
+    c = page.locator(f'[id="{lab.get_attribute("for")}"]').first
+    for how in (lambda: c.evaluate("e => e.click()"), lambda: lab.click(force=True), lambda: c.click(force=True)):
+        if c.is_checked():
+            break
+        try:
+            how()
+        except Exception:
+            pass
+        page.wait_for_timeout(400)
+    return c.is_checked()
+
+
+def set_check(page, f: dict, on: bool = True) -> bool:
+    c = box(page, f).locator("input[type=checkbox]").first
+    if c.is_checked() != on:
+        c.click(force=True)
+        page.wait_for_timeout(200)
+    return c.is_checked() == on
+
+
+def set_date(page, f: dict, month: int | None, year: int, day: int | None = None) -> bool:
+    """Spinbuttons under display overlays: a click times out. Focus the first one and type the whole date; each segment
+    advances by itself, so typing segment by segment collides (Brambles self-identify, 2026-12-02; focus idea from workday-autofill)."""
+    w = box(page, f)
+    first = w.locator('[data-automation-id^="dateSection"][data-automation-id$="-input"]').first
+    first.evaluate("e => { e.scrollIntoView({block: 'center'}); e.focus(); }")
+    seq = (f"{month:02d}" if month and w.locator('[data-automation-id="dateSectionMonth-input"]').count() else "") + \
+          (f"{day:02d}" if day and w.locator('[data-automation-id="dateSectionDay-input"]').count() else "") + str(year)
+    page.keyboard.type(seq, delay=90)
+    page.keyboard.press("Tab")
+    page.wait_for_timeout(300)
+    vals = w.locator('[data-automation-id^="dateSection"][data-automation-id$="-input"]').evaluate_all("els => els.map(e => e.value)")
+    return str(year) in vals
+
+
+def put(page, f: dict, value) -> bool:
+    try:
+        from vendor import wa_widgets  # an open dropdown blocks every later click (Thinkbrg GPA, 2026-12-02)
+        wa_widgets.close_popups(page)
+        if f["widget"] == "text":
+            return set_text(page, f, value)
+        if f["widget"] == "list":
+            return set_list(page, f, value)
+        if f["widget"] == "multi":
+            return set_multi(page, f, value)
+        if f["widget"] == "radio":
+            return set_radio(page, f, value)
+        if f["widget"] == "check":
+            return set_check(page, f, value in (True, "Yes", "checked"))
+        if f["widget"] == "checks":
+            return set_checks(page, f, value)
+        if f["widget"] == "date":
+            return set_date(page, f, *value)
+    except Exception as e:
+        log(f"  ! {f['label'][:60]}: {type(e).__name__} {str(e)[:100]}")
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+    return False
+
+
+# ---- steps ----------------------------------------------------------------------------------
+
+def my_information(page, fx: dict, company: str = "") -> list[str]:
+    phone = re.sub(r"\D", "", fx["phone"])[-10:]
+    rules = [  # (label pattern, value); first match wins
+        (r"how did you hear|^source", "SOURCE"),
+        (r"previously (?:worked|been employed)|former (?:employee|worker)|worked for .* before|current or former", "No"),
+        (r"^country(?: / territory)?$|^country$", "United States of America"),
+        (r"^(?:legal )?first name|given name", fx["first_name"]), (r"^(?:legal )?last name|family name", fx["last_name"]),
+        (r"address line 1|^street", fx["address"]), (r"^city", fx["city"].split(",")[0]), (r"^state|province", fx["state"]),
+        (r"postal code|zip", fx["zip"]), (r"^email", fx["email"]),
+        (r"phone device type", "Mobile"), (r"country phone code", "United States of America (+1)"), (r"^phone number", phone),
+    ]
+    bad = []
+    for f in scan(page):
+        if f["widget"] in ("readonly", "file") or f["value"] and f["widget"] != "check":
+            continue
+        val = next((v for p, v in rules if re.search(p, f["label"], re.I)), None)
+        if f["aid"] == "formField-candidateIsPreviousWorker":  # Workday's own "worked here before?" field, whatever its label (Thinkbrg asks for a work email)
+            val = "No" if not any(e in (company or "").lower() for e in applicant.employers()) else None
+        if val is None:
+            if f["required"]:
+                bad.append(f"no saved answer: {f['label']}")
+            continue
+        if val == "SOURCE":
+            ok = any(put(page, f, v) for v in ("Job Board > Indeed", "Indeed", "Job Board", "Online Job Board", "Internet"))
+        else:
+            ok = put(page, f, val)
+        if not ok and f["required"]:
+            bad.append(f"not filled: {f['label']} = {val}")
+    return bad
+
+
+def section(page, name: str):
+    """One My Experience section: a role=group labelled by its heading id, e.g. 'Work-Experience-section'. Employers choose which sections exist."""
+    return page.locator(f'[role=group][aria-labelledby="{name.replace(" ", "-")}-section"]')
+
+
+def add_entry(page, name: str) -> bool:
+    btn = section(page, name).first.locator('[data-automation-id="add-button"]').last
+    if not btn.count():
+        return False
+    btn.click()
+    page.wait_for_timeout(1500)
+    return True
+
+
+def experience_groups(page, kind: str) -> list[str]:
+    """Each Work Experience / Education entry is a role=group labelled 'Work Experience 1', ...; tag them for scoped scans."""
+    return page.evaluate(r"""(kind) => {
+      const out = [];
+      for (const g of document.querySelectorAll('[role=group]')) {
+        const id = g.getAttribute('aria-labelledby'); const h = id && document.getElementById(id);
+        const t = (h ? h.innerText : '').trim();
+        if (new RegExp('^' + kind + '\\s*\\d+$', 'i').test(t)) { g.setAttribute('data-wd-scope', t.replace(/\s+/g, '-')); out.push(t.replace(/\s+/g, '-')); }
+      }
+      return out;
+    }""", kind)
+
+
+def fill_entry(page, scope: str, values: list[tuple]) -> list[str]:
+    bad = []
+    fields = scan(page, scope)
+    for pat, val in values:
+        f = next((x for x in fields if re.search(pat, x["label"], re.I)), None)
+        if not f:
+            continue
+        alts = val if isinstance(val, list) else [val]
+        if f["value"] and f["widget"] not in ("date", "check"):
+            if not any(norm(str(v)) in norm(f["value"]) or norm(f["value"]) in norm(str(v)) for v in alts):
+                bad.append(f"{scope}: {f['label']} holds {f['value'][:40]!r}, expected {alts[0]}")
+            continue
+        # read back after a miss: Enter can select the one match before the option check runs (Thinkbrg field of study)
+        if not any(put(page, f, v) for v in alts) and not any(norm(str(v)) == norm(x["value"]) for v in alts for x in scan(page, scope) if x["label"] == f["label"]):
+            bad.append(f"{scope}: not filled {f['label']} = {val}")
+    # read every value back once the entry is done: a later click can clear an earlier field (Thinkbrg GPA, 2026-12-02)
+    now = {x["label"]: x["value"] for x in scan(page, scope)}
+    for pat, val in values:
+        label = next((k for k in now if re.search(pat, k, re.I)), None)
+        alts = val if isinstance(val, list) else [val]
+        if label is None or isinstance(val, (tuple, bool)):
+            continue  # dates and tick boxes are checked by their own setters
+        if not any(norm(str(v)) and (norm(str(v)) in norm(now[label]) or norm(now[label]) and norm(now[label]) in norm(str(v))) for v in alts):
+            bad.append(f"{scope}: {label} reads {now[label][:40]!r} after filling, expected {alts[0]}")
+    return list(dict.fromkeys(bad))
+
+
+def ym(s_: str) -> tuple:
+    y, _, m = s_.partition("-")
+    return (int(m) if m else None, int(y))
+
+
+def my_experience(page, hist: dict, resume: Path) -> list[str]:
+    bad = []
+    for kind, items, rows in (
+        ("Work Experience", hist["work"], lambda w: [(r"job title", w["title"]), (r"^company", w["company"]), (r"^location", w["location"]),
+                                                     (r"currently work here", w["current"]), (r"^from", ym(w["startDate"])), (r"^to$", ym(w["endDate"])),
+                                                     (r"role description", w["description"])]),
+        ("Education", hist["edu"], lambda e: [(r"school|university", e["school"]), (r"^degree", ["Bachelor's Degree", "Bachelor of Science", "B.S.", "BS", "Bachelors", e["degree"]]),  # Thinkbrg offers only B.A/B.S/M.S/MBA/Doctorate
+                                             (r"field of study", [e["field"], "Computer and Information Science"] if e["field"] == "Computer Science" else e["field"]),  # Workday's standard list (CIP) has no plain "Computer Science"
+                                             (r"overall result|gpa", e["gpa"].split("/")[0] if e.get("gpa") else None),
+                                             (r"^from", ym(str(e["startDate"]))), (r"^to|actual or expected", ym(e["endDate"]))]),
+    ):
+        if not section(page, kind).count():
+            log(f"  {kind}: not on this employer's form")
+            continue
+        groups = experience_groups(page, kind)
+        if len(groups) > len(items):
+            bad.append(f"{kind}: {len(groups)} entries already on the page, {len(items)} on the resume")
+        while len(groups) < len(items):
+            add_entry(page, kind)
+            new = experience_groups(page, kind)
+            if len(new) == len(groups):
+                bad.append(f"{kind}: Add did not create an entry")
+                break
+            groups = new
+        for g, item in zip(groups, items):
+            bad += fill_entry(page, g, [(p, v) for p, v in rows(item) if v not in (None, False)])
+            ENTERED.extend(x for x in (item.get("title"), item.get("company"), item.get("school")) if x)
+    # resume
+    up = page.locator("input[type=file]").first
+    if up.count():
+        if not page.get_by_text(resume.name).count():
+            up.set_input_files(str(resume))
+            try:
+                page.locator('[data-automation-id="file-upload-successful"], [data-automation-id="file-upload-item"]').first.wait_for(timeout=20000)
+            except Exception:
+                bad.append("resume upload not confirmed")
+            settle(page, 1500)
+        names = page.locator('[data-automation-id="file-upload-item"], [data-automation-id="file-upload-successful"]').all_inner_texts()
+        if not any(resume.name in n for n in names) and not page.get_by_text(resume.name).count():
+            bad.append(f"uploaded file not shown: {names}")
+    # websites: LinkedIn field if present, otherwise one website row per link
+    for f in scan(page):
+        if re.search(r"linkedin", f["label"], re.I) and not f["value"]:
+            if not put(page, f, hist["links"]["linkedin"]):
+                bad.append("LinkedIn not filled")
+    for f in scan(page):
+        if f["required"] and not f["value"] and f["widget"] not in ("file", "readonly", "check"):
+            bad.append(f"required and empty: {f['label']}")
+    return bad
+
+
+def screening(page, prof: dict, company: str, today: str) -> list[str]:
+    """Application Questions, Voluntary Disclosures, Self Identify: answers.plan decides; unknown required questions are flagged."""
+    fx = answers.facts(prof)
+    fields = [f for f in scan(page) if f["widget"] not in ("readonly", "file")]
+    qs, byname, bad = [], {}, []
+    for f in fields:
+        if f["value"] and f["widget"] != "check":
+            continue
+        # the self-identification form's own name and date lines identify the form; they are not questions
+        if re.fullmatch(r"(?:your )?name", f["label"], re.I) and f["widget"] == "text":
+            put(page, f, fx["full_name"]) or bad.append(f"not filled: {f['label']}")
+            continue
+        if re.fullmatch(r"(?:today'?s )?date", f["label"], re.I) and f["widget"] == "date":
+            d = date.fromisoformat(today)
+            put(page, f, (d.month, d.year, d.day)) or bad.append(f"not filled: {f['label']}")
+            continue
+        if f["aid"] == "formField-disabilityStatus" and "disabilit" not in f["label"].lower():
+            f["label"] = "Disability status: " + f["label"]  # labelled only "Please check one of the boxes below" (Brambles)
+        opts = f["options"]
+        if f["widget"] == "list":
+            try:
+                opts = list_options(page, f)
+            except Exception:
+                opts = []
+        if f["widget"] == "check":
+            opts = ["Yes", "No"]
+        kind = "select" if opts else "input_text"
+        name = f["id"]
+        byname[name] = f
+        qs.append({"label": f["label"], "required": f["required"], "fields": [{"name": name, "type": kind, "values": [{"label": o} for o in opts]}]})
+    p = answers.plan(qs, prof, company)
+    for name, val in p["answers"].items():
+        f = byname.get(name)
+        if not f:
+            continue
+        if f["widget"] == "date" and isinstance(val, str):
+            # a date picker for a saved text answer: the owner's exact start date (2026-12-02); anything else is left to the owner
+            if fx.get("start_date") and val == fx["start_date"]:
+                val = tuple(applicant.get("start_date_picker", ()))
+            else:
+                bad.append(f"date picker, saved answer is text: {f['label']} = {val}")
+                continue
+        log(f"  {f['label'][:90]!r} -> {val!r}")
+        if not put(page, f, val):
+            bad.append(f"not filled: {f['label']} = {val}")
+    for k, label in p["blocked"]:
+        bad.append(f"no saved answer ({k}): {label}")
+    for q in qs:  # required, and plan neither answered nor blocked it
+        if q["required"] and q["fields"][0]["name"] not in p["answers"] and not any(label == q["label"] for _, label in p["blocked"]):
+            bad.append(f"no saved answer: {q['label']}")
+    return list(dict.fromkeys(bad))
+
+
+def next_step(page) -> tuple[str, list[str]]:
+    before = step(page)
+    btn = page.locator('[data-automation-id="pageFooterNextButton"], [data-automation-id="bottom-navigation-next-button"]').first
+    if re.search(r"submit", btn.inner_text(), re.I):
+        raise b.BridgeError("refusing to click Submit")
+    for _ in range(30):  # after Back, Workday can leave Save disabled (Thinkbrg, 2026-12-02)
+        if btn.is_enabled():
+            break
+        page.wait_for_timeout(500)
+    if not btn.is_enabled():
+        return before, ["Save and Continue stays disabled"]
+    btn.click()
+    for _ in range(40):
+        page.wait_for_timeout(500)
+        if step(page) != before:
+            settle(page, 800)
+            return step(page), []
+        if errs := errors(page):
+            return before, errs
+    return step(page), errors(page) or ["the step did not change"]
+
+
+def back_step(page) -> str:
+    before = step(page)
+    page.locator('[data-automation-id="pageFooterBackButton"], [data-automation-id="bottom-navigation-back-button"]').first.click()
+    for _ in range(40):  # read nothing until the previous step is really on screen (a too-early read compared the wrong page)
+        page.wait_for_timeout(500)
+        if step(page) != before:
+            break
+    settle(page, 1500)
+    for _ in range(20):
+        if scan(page):
+            break
+        page.wait_for_timeout(500)
+    return step(page)
+
+
+def snapshot(page) -> dict:
+    return {f["label"]: f["value"] for f in scan(page) if f["widget"] not in ("file",)}
+
+
+from vendor.wa_widgets import US_STATES  # noqa: E402
+ABBR = {v: k for k, v in US_STATES.items()}
+ENTERED: list[str] = []  # work and education entries this run filled (employers choose which sections exist)
+
+
+def review_check(page, resume: Path, typed: dict) -> list[str]:
+    """Everything entered, read back from the Review page text. Review reformats some values (IL for Illinois, +1 and
+    punctuation in phone numbers, ticked boxes as Yes), so those are compared loosely: phone by digits, state by either form."""
+    body, prev = "", None
+    for _ in range(30):  # Review fills in after the step label changes; a first read missed most values (Thinkbrg, 2026-12-02)
+        body = re.sub(r"\s+", " ", page.inner_text("body"))
+        if resume.name in body and body == prev:
+            break
+        prev = body
+        page.wait_for_timeout(700)
+    digits = re.sub(r"\D", "", body)
+    out = []
+    for w in dict.fromkeys(ENTERED + [resume.name] + [v for v in typed.values() if isinstance(v, str) and 2 < len(v) < 80 and v != "checked"]):
+        if norm(w) in norm(body) or (len(d := re.sub(r"\D", "", w)) >= 7 and d in digits) or (w in ABBR and f", {ABBR[w]} " in body):
+            continue
+        out.append(f"not on Review: {w}")
+    return out
+
+
+# ---- run -----------------------------------------------------------------------------------
+
+def run(url: str, create: bool, recheck: bool) -> dict:
+    job = find_job(url)
+    resume = OUT / applicant.resume_filename()
+    OUT.mkdir(parents=True, exist_ok=True, mode=0o700)
+    resume.write_bytes(Path(job["resume_pdf"]).read_bytes())
+    prof = answers.load_profile(Path(b.os.environ["APPLYPILOT_DIR"]))
+    fx, hist = answers.facts(prof), history()
+    report = {"job": job["url"], "company": job["company"], "title": job["title"], "resume": job["resume_pdf"], "steps": [], "flags": [], "pauses": []}
+    shot = OUT / f"workday-{re.sub(r'[^A-Za-z0-9_-]', '', s.key(b.apply_url(job)))}"
+
+    from playwright.sync_api import sync_playwright
+    pw = sync_playwright().start()
+    br = autoapply.connect(pw)
+    page = next((pg for pg in br.contexts[0].pages if "myworkdayjobs.com" in pg.url), None) or br.contexts[0].new_page()
+    page.set_default_timeout(10000)
+    page.bring_to_front()
+    open_form(page, b.apply_url(job))
+    today = date.today().isoformat()
+    typed: dict = {}
+    rechecked: set = set()
+    for _ in range(14):
+        st = step(page)
+        log(f"STEP {st}")
+        if st == "sign in":
+            why = sign_in(page, fx["email"], create)
+            if why:
+                report["pauses"].append(f"sign in: {why}")
+                if not wait_human(page, f"sign-in needs you ({why})", lambda p: step(p) != "sign in"):
+                    report["result"] = "stopped at sign in"
+                    break
+            settle(page, 1500)
+            continue
+        if st == "job page":
+            open_form(page, b.apply_url(job))
+            if step(page) == "job page":
+                report["result"] = "could not open the application"
+                break
+            continue
+        if re.search(r"review", st, re.I):
+            report["review_issues"] = review_check(page, resume, typed)
+            page.screenshot(path=str(shot) + "-review.png", full_page=True)
+            report["result"] = "at Review, not submitted"
+            break
+        # the progress bar renders before the form: an early scan sees nothing and nothing gets filled (2026-12-02)
+        for _ in range(30):
+            if scan(page):
+                break
+            page.wait_for_timeout(500)
+        settle(page, 800)
+        if re.search(r"my information", st, re.I):
+            bad = my_information(page, fx, job["company"])
+        elif re.search(r"experience", st, re.I):
+            bad = my_experience(page, hist, resume)
+        else:
+            bad = screening(page, prof, job["company"], today)
+        bad += [f"required and empty: {f['label']}" for f in scan(page)
+                if f["required"] and not f["value"] and f["widget"] not in ("file", "readonly") and f"required and empty: {f['label']}" not in bad]
+        snap = snapshot(page)
+        typed.update({k: v for k, v in snap.items() if v})
+        page.screenshot(path=f"{shot}-{norm(st).replace(' ', '-')}.png", full_page=True)
+        report["steps"].append({"step": st, "issues": bad})
+        for x in bad:
+            log("  FLAG", x)
+        if bad:
+            report["flags"] += [f"{st}: {x}" for x in bad]
+            if not wait_human(page, f"'{st}' needs you: " + "; ".join(bad)[:400] + ". Fix it and click Save and Continue",
+                              lambda p, st=st: step(p) != st):
+                report["result"] = f"stopped on {st}"
+                break
+            continue
+        new, errs = next_step(page)
+        if errs:
+            report["flags"] += [f"{st}: page error: {e}" for e in errs]
+            for e in errs:
+                log("  ERROR", e)
+            if not wait_human(page, f"'{st}' shows errors: " + "; ".join(errs)[:400] + ". Fix and click Save and Continue",
+                              lambda p, st=st: step(p) != st):
+                report["result"] = f"stopped on {st}"
+                break
+            continue
+        if recheck and re.search(r"experience|question", st, re.I) and st not in rechecked:
+            rechecked.add(st)
+            # back to the step just saved, read every value again, and forward
+            back = back_step(page)
+            again = snapshot(page)
+            lost = {k: (v, again.get(k)) for k, v in snap.items() if v and norm(again.get(k) or "") != norm(v)}
+            report["steps"][-1]["recheck"] = {"step": back, "lost": lost}
+            log(f"  RECHECK {back}: {'all values kept' if not lost else lost}")
+            if lost:
+                report["flags"] += [f"{back}: lost after Save: {k}" for k in lost]
+            if next_step(page)[1]:  # Save stuck after Back: reload; the draft resumes and the loop carries on from that step
+                log("  Save disabled after Back: reloading the draft")
+                page.reload(wait_until="domcontentloaded")
+                settle(page, 3000)
+    report.setdefault("result", "page limit")
+    (Path(str(shot) + ".json")).write_text(json.dumps(report, indent=1))
+    log("RESULT", json.dumps(report))
+    return report
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3 or sys.argv[1] != "fill":
+        sys.exit(__doc__)
+    run(sys.argv[2], "create-account" in sys.argv, "recheck" in sys.argv)
