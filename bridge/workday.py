@@ -418,9 +418,20 @@ def set_checks(page, f: dict, value: str) -> bool:
 
 def set_check(page, f: dict, on: bool = True) -> bool:
     c = box(page, f).locator("input[type=checkbox]").first
-    if c.is_checked() != on:
-        c.click(force=True)
-        page.wait_for_timeout(200)
+    lab = box(page, f).locator("label").first
+    # some boxes ignore a forced click (eBay terms, 2026-12-08): try a DOM click, the label, then a real mouse click
+    def mouse():
+        c.scroll_into_view_if_needed()
+        bb = c.bounding_box() or {}
+        page.mouse.click(bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2)
+    for how in (lambda: c.click(force=True), lambda: c.evaluate("e => e.click()"), lambda: lab.click(), mouse):
+        if c.is_checked() == on:
+            break
+        try:
+            how()
+        except Exception:
+            pass
+        page.wait_for_timeout(300)
     return c.is_checked() == on
 
 
@@ -537,7 +548,7 @@ def put_ai(page, f: dict, wanted: list) -> bool:
 # listed option exactly. Name/signature fields get the profile's full name, never a model answer. Consent and
 # e-signature boxes are ticked. Contact details are never sent to the model.
 SIGN = re.compile(r"typ\w* (?:in )?(?:my|your) (?:full |legal )?name|signature|sign (?:your|my) name|^(?:full |legal )?name$", re.I)
-CONSENT_BOX = re.compile(r"consent|electronic signature|i have read|i agree|i acknowledge|i certify|confirm the (?:statement|terms|information)", re.I)
+CONSENT_BOX = re.compile(r"consent|electronic signature|i have read|i agree|i acknowledge|i certify|confirm the (?:statement|terms|information)|^\s*(?:i )?agree\W*$", re.I)
 
 
 def auto_fill(page, full_name: str) -> list[str]:
