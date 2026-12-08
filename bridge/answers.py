@@ -132,7 +132,8 @@ def rule(label: str) -> str | None:
 
 
 def _rule(label: str) -> str | None:
-    t = re.sub(r"\s+", " ", label).strip()
+    # "current (or most recent) employer" reads as "current or most recent employer" (2026-12-08: the top blocker)
+    t = re.sub(r"\s+", " ", re.sub(r"\((or [^()]{1,30})\)", r"\1", label)).strip()
     for k, r in OCCUPATION:
         if r.search(t):
             return k

@@ -100,12 +100,15 @@ def shown(loc) -> bool:
         return False
 
 
+WAIT_SCALE = float(b.os.environ.get("WORKDAY_WAIT_SCALE", "0.6"))  # fixed waits after the spinner is gone; 1.0 = the old timing
+
+
 def settle(page, ms: int = 600):
     for _ in range(40):
         if not page.locator('[data-automation-id="loadingSpinner"], [data-automation-id="wd-LoadingPanel"]').count():
             break
         page.wait_for_timeout(250)
-    page.wait_for_timeout(ms)
+    page.wait_for_timeout(int(ms * WAIT_SCALE))
 
 
 def step(page) -> str:
@@ -144,7 +147,7 @@ def errors(page) -> list[str]:
         for e in page.locator(sel).all():
             try:
                 # role=alert also carries "<file> successfully uploaded" (2026-12-02): not an error
-                if e.is_visible() and (t := re.sub(r"\s+", " ", e.inner_text()).strip()) and not re.search(r"successfully uploaded", t, re.I):
+                if e.is_visible() and (t := re.sub(r"\s+", " ", e.inner_text()).strip()) and not re.search(r"successfully uploaded|page is loaded", t, re.I):
                     out.append(t[:160])
             except Exception:
                 pass
@@ -586,7 +589,8 @@ def submit(page, job: dict) -> dict:
     for _ in range(40):
         page.wait_for_timeout(500)
         body = page.inner_text("body")
-        if "/jobTasks/completed" in page.url or re.search(r"application submitted|thank you for applying|application received", body, re.I):
+        if "/jobTasks/completed" in page.url or "/userHome" in page.url or re.search(r"application submitted|thank you for (?:applying|your application)|application received", body, re.I) \
+                or (not page.locator('[data-automation-id="progressBar"]').count() and re.search(r"search for jobs|candidate home", body, re.I)):
             from applypilot.apply.launcher import mark_job
             mark_job(job["url"], "applied")
             log("SUBMITTED")
@@ -865,6 +869,18 @@ def review_check(page, resume: Path, typed: dict) -> list[str]:
 
 # ---- run -----------------------------------------------------------------------------------
 
+_PW = None
+
+
+def playwright():
+    """One Playwright for the whole process: a second sync_playwright().start() fails inside the first one's loop (2026-12-08)."""
+    global _PW
+    if _PW is None:
+        from playwright.sync_api import sync_playwright
+        _PW = sync_playwright().start()
+    return _PW
+
+
 def run(url: str, create: bool, recheck: bool, auto: bool = False, send: bool = False) -> dict:
     job = find_job(url)
     resume = OUT / applicant.resume_filename()
@@ -875,8 +891,7 @@ def run(url: str, create: bool, recheck: bool, auto: bool = False, send: bool = 
     report = {"job": job["url"], "company": job["company"], "title": job["title"], "resume": job["resume_pdf"], "steps": [], "flags": [], "pauses": []}
     shot = OUT / f"workday-{re.sub(r'[^A-Za-z0-9_-]', '', s.key(b.apply_url(job)))}"
 
-    from playwright.sync_api import sync_playwright
-    pw = sync_playwright().start()
+    pw = playwright()
     br = autoapply.connect(pw)
     page = next((pg for pg in br.contexts[0].pages if "myworkdayjobs.com" in pg.url), None) or br.contexts[0].new_page()
     page.set_default_timeout(10000)
@@ -893,6 +908,7 @@ def run(url: str, create: bool, recheck: bool, auto: bool = False, send: bool = 
             if why and create and "create" not in why:
                 why = sign_in(page, fx["email"], False)  # the account may exist already: try signing in once
             if why:  # never wait on a sign-in screen (the owner, 2026-12-08): give up on this job and move on
+                remember_bad_host(b.apply_url(job), why)
                 report["pauses"].append(f"sign in: {why}")
                 report["result"] = f"skipped: sign-in failed ({why})"
                 log(f"SKIP sign-in failed: {why}")
@@ -902,7 +918,13 @@ def run(url: str, create: bool, recheck: bool, auto: bool = False, send: bool = 
         if st == "job page":
             open_form(page, b.apply_url(job))
             if step(page) == "job page":
-                report["result"] = "could not open the application"
+                if page.get_by_role("button", name=re.compile(r"view application", re.I)).count() or \
+                        page.get_by_role("link", name=re.compile(r"view application", re.I)).count():
+                    from applypilot.apply.launcher import mark_job
+                    mark_job(job["url"], "applied")  # Workday shows "View Application" only after a submission
+                    report["result"] = "already applied"
+                else:
+                    report["result"] = "could not open the application"
                 break
             continue
         if re.search(r"review", st, re.I):
@@ -982,16 +1004,35 @@ def run(url: str, create: bool, recheck: bool, auto: bool = False, send: bool = 
     return report
 
 
+BAD_HOSTS = Path(b.os.environ.get("APPLYPILOT_DIR", ".")) / "workday-bad-hosts.json"
+
+
+def remember_bad_host(url: str, why: str) -> None:
+    """A Workday site whose sign-in failed (email code, locked, rejected) is not tried again by `next`."""
+    from urllib.parse import urlparse
+    d = json.loads(BAD_HOSTS.read_text()) if BAD_HOSTS.exists() else {}
+    d[urlparse(url).netloc] = why[:120]
+    BAD_HOSTS.write_text(json.dumps(d, indent=1))
+
+
+def bad_hosts() -> set:
+    return set(json.loads(BAD_HOSTS.read_text())) if BAD_HOSTS.exists() else set()
+
+
 def run_next(argv: list[str]) -> list[dict]:
-    """The next N eligible Workday jobs, newest first: approve each with the standard resume and run it. Failures are skipped."""
+    """Complete N Workday applications, newest jobs first: approve each with the standard resume and run it. A job that fails
+    (sign-in, closed posting, unanswerable question) is skipped and the next one is tried, up to 5*N attempts."""
     n = next((int(x) for x in argv if x.isdigit()), 1)
     skip = [x.lower() for a in argv if a.startswith("skip=") for x in a[5:].split(",")]
     skip += [x.lower() for x in (b.cfg("settings").get("workday_skip_companies") or [])]
     done = []
+    sent = lambda: sum(str(r.get("result", "")).startswith("submitted") or "Review" in str(r.get("result", "")) for r in done)
     for j in autoapply.eligible_jobs():
-        if len(done) >= n:
+        if sent() >= n or len(done) >= max(10, 5 * n):  # N = applications completed; skipped jobs do not count
             break
-        if (s.ats(b.apply_url(j) or "") or ("",))[0] != "workday" or any(x in (j["company"] or "").lower() for x in skip):
+        from urllib.parse import urlparse
+        if (s.ats(b.apply_url(j) or "") or ("",))[0] != "workday" or any(x in (j["company"] or "").lower() for x in skip) \
+                or urlparse(b.apply_url(j)).netloc in bad_hosts():
             continue
         try:
             autoapply.approve(j)
@@ -1007,7 +1048,7 @@ def run_next(argv: list[str]) -> list[dict]:
                 from applypilot.apply.launcher import mark_job
                 mark_job(j["url"], "failed", r["result"][:200])  # never offered again
         done.append(r)
-        if not str(r.get("result", "")).startswith("submitted") and "Review" not in str(r.get("result", "")):
+        if not str(r.get("result", "")).startswith(("submitted", "already applied")) and "Review" not in str(r.get("result", "")):
             from applypilot.apply.launcher import mark_job
             mark_job(j["url"], "failed", str(r.get("result"))[:200])  # skipped jobs are not offered again
     for r in done:

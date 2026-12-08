@@ -181,13 +181,14 @@ def fill(page, plan: dict, resume: Path) -> list[str]:
 
 def connect(p):
     """A dedicated, plain Chrome profile. Chrome launched by Playwright itself stalls on these forms (2026-11-30)."""
-    at = "http://127.0.0.1:9333"
+    port = int(b.os.environ.get("CDP_PORT", 9333))  # a second port = a second Chrome, for runs in parallel
+    at = f"http://127.0.0.1:{port}"
     try:
         br = p.chromium.connect_over_cdp(at)
         br.contexts[0].new_page().close()  # a window the owner closed leaves nothing to open a tab in
         return br
     except Exception:
-        prof = Path(b.os.environ["APPLYPILOT_DIR"]).parent / "chrome-apply"
+        prof = Path(b.os.environ["APPLYPILOT_DIR"]).parent / ("chrome-apply" if port == 9333 else f"chrome-apply-{port}")
         prof.mkdir(mode=0o700, parents=True, exist_ok=True)
         import shutil
         chrome = b.os.environ.get("CHROME_PATH") or next((c for c in ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -195,7 +196,7 @@ def connect(p):
         if not chrome:
             raise b.BridgeError("Chrome not found: install Google Chrome or set CHROME_PATH")
         subprocess.Popen([chrome, f"--user-data-dir={prof}", "--remote-debugging-address=127.0.0.1",
-                          "--remote-debugging-port=9333", "--no-first-run", "--no-default-browser-check", "--window-size=1400,950", "about:blank"],
+                          f"--remote-debugging-port={port}", "--no-first-run", "--no-default-browser-check", "--window-size=1400,950", "about:blank"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         time.sleep(5)
         return p.chromium.connect_over_cdp(at)
@@ -397,7 +398,7 @@ def main(argv):
     prof["personal"] = {k: v for k, v in prof["personal"].items() if k in ("city", "province_state", "country")}  # the model gets no contact details
     context = b.doc_text(b.base_resume("software-engineering"))[:5000]
     context = re.sub(r"\S+@\S+|\(?\d{3}\)?[ .-]?\d{3}[ .-]?\d{4}", "", context) + "\n" + json.dumps({k: prof[k] for k in ("personal", "skills_boundary", "work_authorization", "availability")}) + "\n" + "\n".join(qa)
-    use_llm, ai, results = "llm" in argv, {"calls": 0, "chars": 0}, []
+    use_llm, ai, results = "nollm" not in argv, {"calls": 0, "chars": 0}, []  # Gemini on by default (2026-12-08); "nollm" turns it off
 
     memo_file = SHOTS / "flash-answers.json"
     memo = json.loads(memo_file.read_text()) if memo_file.exists() else {}
