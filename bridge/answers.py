@@ -39,6 +39,8 @@ def facts(profile: dict) -> dict:
 
 
 DIRECT = [  # checked before NEVER: each is one plain question with a saved answer
+    # the owner, 2026-12-08: "type your name" / signature lines get the full name
+    ("full_name", re.compile(r"(?:by )?typ\w* (?:in )?(?:my|your) (?:full |legal )?name|electronic signature.{0,40}(?:name|type)|(?:sign|signature)\W*(?:full |legal )?name", re.I)),
     ("us_person", re.compile(r"are you (?:a|an) u\.?s\.? person", re.I)),
     ("deemed_export", re.compile(r"^does the deemed export rule affect your employment\b", re.I)),
     ("in_us", re.compile(r"do you currently reside (?:with)?in the (?:continental )?(?:united states|u\.?s\.?)", re.I)), ("in_us", re.compile(r"are you (?:currently |presently )?(?:located|living|residing|based) in the (?:us|u\.s\.|united states)\b[^,]{0,12}\?", re.I)),
@@ -280,24 +282,30 @@ def plan(questions: list[dict], profile: dict, company: str, guess=None, infer=N
                 out["blocked"].append(("trap", label))
             continue
         if DEMOGRAPHIC.search(label) and rule(label.split("gender/race survey: ")[-1]) not in ("authorized", "sponsorship", "citizen", "us_person", "in_us"):  # the owner: "prefer not to answer" or nothing
+            dem, kind, survey = applicant.get("demographics") or {}, None, label.split("gender/race survey: ")[-1]
+            if re.search(r"hispanic|latin", survey, re.I) and not re.search(r"\brace\b|racial", survey, re.I):
+                kind = "hispanic"
+            elif re.search(r"\brace\b|racial|ethnic", survey, re.I) and not re.search("gender/race survey", label):
+                kind = "race"
+            elif re.search(r"veteran|military", survey, re.I):
+                kind = "veteran"
+            elif re.search(r"disabilit", survey, re.I):
+                kind = "disability"
+            elif re.search(r"gender|\bsex\b", survey, re.I) and not re.search(r"orientation|identity|transgender|pronoun", survey, re.I):
+                kind = "gender"
+            mine = None
+            for rx in dem.get(kind) or []:  # your saved choice: first pattern with any match wins
+                if mine := [o for o in opts if re.search(rx, o, re.I)]:
+                    break
+            if mine and len(mine) == 1 and (q.get("required") or kind in (applicant.get("demographics_always") or [])):
+                out["answers"][x["name"]] = mine[0]
+                continue
             if not q.get("required") and x.get("type") == "select" and opts:  # the owner: decline optional demographic questions
                 no = [o for o in opts if DECLINE.search(o)]
                 if len(no) == 1 and x["name"].startswith("_systemfield_eeoc"):
                     out["answers"][x["name"]] = no[0]
             if q.get("required"):
-                mine, dem = None, applicant.get("demographics") or {}  # required ones: your saved choice, else decline
-                if re.search(r"hispanic|latin", label, re.I) and not re.search(r"\brace\b|racial", label, re.I):
-                    kind = "hispanic"
-                elif re.search(r"\brace\b|racial|ethnic", label, re.I) and not re.search("gender/race survey", label):
-                    kind = "race"
-                elif re.search(r"veteran|military", label, re.I):
-                    kind = "veteran"
-                else:
-                    kind = None
-                for rx in dem.get(kind) or []:  # first pattern with any match wins
-                    if mine := [o for o in opts if re.search(rx, o, re.I)]:
-                        break
-                no = mine if mine and len(mine) == 1 else [o for o in opts if DECLINE.search(o)]
+                no = [o for o in opts if DECLINE.search(o)]
                 if no:
                     out["answers"][x["name"]] = no[0]
                 else:

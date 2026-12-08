@@ -91,6 +91,15 @@ option_patterns:
 # Required demographic questions (EEO). Nothing here = the "decline to answer" option is picked.
 # Each kind: regexes tried in order against the options; a single match is used.
 demographics: {}
+#  gender: ["^female$", "^woman$"]
+#  disability: ["^no,? i (?:do not|don.?t) have"]
 #  hispanic: ["^no\\b|not hispanic"]
 #  race: ["^decline"]
 #  veteran: ["not a (?:protected )?veteran|^no\\b(?!.*(?:answer|disclos))|never served|not (?:a )?(?:veteran|served)"]
+demographics_always: []   # kinds above to answer even when the question is optional, e.g. [gender, disability]
+
+# Extra facts for auto mode (workday.py ... auto): Gemini answers unfamiliar questions from these and the answers above.
+ai_context:
+  - "U.S. citizen; needs no sponsorship."
+  - "Never held a government role."
+  - "No relatives at the employer, no noncompete, no conflicts of interest."

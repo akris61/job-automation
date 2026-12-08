@@ -1,13 +1,16 @@
-"""Workday applications in the visible apply Chrome: fill every step of the wizard and stop on Review. Never clicks Submit.
+"""Workday applications in the visible apply Chrome (Playwright over CDP, port 9333).
 
-  workday.py fill URL [create-account] [recheck]
+  workday.py fill URL [create-account] [auto] [submit] [recheck]
+  workday.py next [N] [create-account] [auto] [submit] [skip=boeing,caci]   the next N eligible Workday jobs
 
-URL is the job's url or its Workday link. The job must be approved in the review queue, not applied to, and not a duplicate.
-Answers come from the same places as autoapply.py: profile.json, the owner's qa_knowledge rows (answers.plan) and ~/.job-apply
-(work history and education, limited to the employers and school on the approved resume). Sign-in uses the Keychain site
-login; anything the page still wants (no account, an email code, a CAPTCHA) and every required question without a saved
-answer pauses the run in the same window until the owner has dealt with it. "create-account" (the owner's per-run choice)
-creates the employer's account and ticks its terms box. Written for this project; the reference repos were read, not copied.
+  create-account  make the employer's Workday account if there is none (ticks its terms box)
+  auto            never pause: Gemini answers questions the saved answers miss (from config/applicant.yaml), consent
+                  boxes are ticked, name/signature fields get your full name; a job that still has an empty required
+                  field is skipped
+  submit          click Submit on Review, wait for the confirmation, mark the job applied (needs allow_real_submissions)
+
+Without auto, an unknown required question pauses the run in the window until you fix it. Sign-in never pauses: if it
+fails, the job is skipped. The job must be approved in the review queue, not applied to, and not a duplicate.
 """
 from __future__ import annotations
 
@@ -171,7 +174,10 @@ def click_through(page, a: str):
     for cf in page.locator('[data-automation-id="click_filter"]').all():
         fb = cf.bounding_box()
         if bb and fb and abs(fb["x"] - bb["x"]) < 4 and abs(fb["y"] - bb["y"]) < 4:
-            cf.click(force=True)
+            # a real mouse click: GM ignores a forced element click on the filter (2026-12-08)
+            cf.scroll_into_view_if_needed()
+            fb = cf.bounding_box() or fb
+            page.mouse.click(fb["x"] + fb["width"] / 2, fb["y"] + fb["height"] / 2)
             return
     btn.click(force=True)
 
@@ -181,6 +187,17 @@ def sign_in(page, email: str, create: bool) -> str | None:
     pw = password()
     if not pw:
         return "no site-login password (SITE_LOGIN_PASSWORD or Keychain)"
+    for _ in range(10):  # social sign-in buttons first, the email form behind a button (WGU, 2026-12-08)
+        if shown(aid(page, "SignInWithEmailButton")):
+            aid(page, "SignInWithEmailButton").first.click()
+            settle(page, 1500)
+            break
+        if shown(aid(page, "signInSubmitButton")) or shown(aid(page, "createAccountSubmitButton")):
+            break
+        page.wait_for_timeout(500)
+    if create and not shown(aid(page, "createAccountSubmitButton")) and shown(aid(page, "createAccountLink")):
+        aid(page, "createAccountLink").first.click()  # the email button can open sign-in, with account creation behind a link
+        settle(page, 1200)
     for _ in range(20):  # the sign-in step's label can show before its form (Thinkbrg)
         if shown(aid(page, "createAccountSubmitButton")) or shown(aid(page, "signInSubmitButton")) or shown(aid(page, "signInLink")):
             break
@@ -320,7 +337,10 @@ def set_list(page, f: dict, value: str) -> bool:
         page.wait_for_timeout(300)
         if norm(want) in norm(btn.inner_text()):
             return True
-    from vendor import wa_widgets  # workday-autofill's dropdown handler as the second try
+    try:
+        from vendor import wa_widgets  # optional, local only (not published): workday-autofill's dropdown handler as the second try
+    except ImportError:
+        return False
     return wa_widgets.select_button_dropdown(page, f["aid"], want)[0] and norm(want) in norm(btn.inner_text())
 
 
@@ -413,8 +433,7 @@ def set_date(page, f: dict, month: int | None, year: int, day: int | None = None
 
 def put(page, f: dict, value) -> bool:
     try:
-        from vendor import wa_widgets  # an open dropdown blocks every later click (Thinkbrg GPA, 2026-12-02)
-        wa_widgets.close_popups(page)
+        close_popups(page)  # an open dropdown blocks every later click (Thinkbrg GPA, 2026-12-02)
         if f["widget"] == "text":
             return set_text(page, f, value)
         if f["widget"] == "list":
@@ -436,6 +455,145 @@ def put(page, f: dict, value) -> bool:
         except Exception:
             pass
     return False
+
+
+def close_popups(page):
+    """Close an open listbox or prompt so the next click lands."""
+    try:
+        if page.locator('[role=listbox]:visible, [data-automation-id="activeListContainer"]:visible').count():
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(200)
+    except Exception:
+        pass
+
+
+# ---- Gemini as the last try for dropdowns ------------------------------------------------------
+# A saved answer that matches no option by text (e.g. "Bachelor's Degree" vs "BS - Bachelor of Science") goes to Gemini
+# with every option the dropdown lists. Gemini only names WHICH listed option means the saved answer; a reply that is
+# not exactly one of the options, or "NONE", leaves the field flagged for the owner. Fields with no saved answer never get here.
+AI_PICKS: dict = {}
+
+
+def all_options(page, f: dict) -> list[str]:
+    if f["widget"] == "list":
+        return list_options(page, f)
+    if f["widget"] == "radio":
+        return list(f["options"])
+    if f["widget"] == "multi":  # an empty search lists the top level
+        inp = box(page, f).locator('[data-automation-id="searchBox"], input').first
+        inp.evaluate("e => { e.scrollIntoView({block: 'center'}); e.focus(); }")
+        inp.fill("")
+        inp.press("Enter")
+        page.wait_for_timeout(1200)
+        texts = page.locator('[data-automation-id="promptOption"], [data-automation-id="promptLeafNode"], [data-automation-id="menuItem"]').all_inner_texts()
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(300)
+        return [t for t in (re.sub(r"\s+", " ", x).strip() for x in texts) if t]
+    return []
+
+
+def ai_option(label: str, wanted: list[str], options: list[str]) -> str | None:
+    if not options or len(options) > 400 or not b.os.environ.get("GEMINI_API_KEY") or b.os.environ["GEMINI_API_KEY"] == "unused":
+        return None
+    key = (label, tuple(wanted), tuple(options))
+    if key in AI_PICKS:
+        return AI_PICKS[key]
+    msg = ("A job application dropdown. Pick the ONE option that means the same as the applicant's saved answer.\n"
+           f"Field: {label}\nSaved answer (any of these wordings): {' | '.join(wanted)}\nOptions:\n" + "\n".join(options) +
+           "\n\nReply with the option text exactly as listed, nothing else. If no option clearly means the saved answer, reply NONE.")
+    try:
+        out = b.chat([{"role": "user", "content": msg}], max_tokens=80).strip().strip('"').strip()
+    except Exception as e:
+        log(f"  ! AI pick failed: {type(e).__name__}")
+        return None
+    choice = next((o for o in options if o == out), None) or next((o for o in options if norm(o) == norm(out)), None)
+    AI_PICKS[key] = choice
+    log(f"  AI pick {label[:50]!r}: {wanted[0]!r} -> {choice!r}")
+    return choice
+
+
+def put_ai(page, f: dict, wanted: list) -> bool:
+    if f["widget"] not in ("list", "multi", "radio"):
+        return False
+    try:
+        options = all_options(page, f)
+    except Exception:
+        return False
+    choice = ai_option(f["label"], [str(w) for w in wanted if isinstance(w, str)], options)
+    return bool(choice) and put(page, f, choice)
+
+
+# ---- auto mode: no pauses ------------------------------------------------------------------------
+# "auto" (the owner, 2026-12-08): every required question the saved answers miss goes to Gemini with the owner's saved
+# context (config/applicant.yaml: answers, resume_employers, ai_context). Gemini returns option text, which must match a
+# listed option exactly. Name/signature fields get the profile's full name, never a model answer. Consent and
+# e-signature boxes are ticked. Contact details are never sent to the model.
+SIGN = re.compile(r"typ\w* (?:in )?(?:my|your) (?:full |legal )?name|signature|sign (?:your|my) name|^(?:full |legal )?name$", re.I)
+CONSENT_BOX = re.compile(r"consent|electronic signature|i have read|i agree|i acknowledge|i certify", re.I)
+
+
+def auto_fill(page, full_name: str) -> list[str]:
+    me = applicant.load()
+    context = {"facts": me.get("answers", {}), "employers_on_resume": me.get("resume_employers", []), "rules": me.get("ai_context", [])}
+    qs = []
+    for f in scan(page):
+        if f["value"] and f["widget"] != "check" or f["widget"] in ("file", "readonly", "date"):
+            continue
+        if f["widget"] == "check":
+            if f["required"] and CONSENT_BOX.search(f["label"]) and put(page, f, True):
+                log(f"  AUTO ticked: {f['label'][:80]}")
+            continue
+        if f["widget"] == "text" and SIGN.search(f["label"]):
+            put(page, f, full_name) and log(f"  AUTO name: {f['label'][:60]}")
+            continue
+        if not f["required"]:
+            continue
+        try:
+            opts = all_options(page, f) if f["widget"] in ("list", "multi", "radio") else []
+        except Exception:
+            opts = []
+        qs.append((f, opts))
+    if qs and b.os.environ.get("GEMINI_API_KEY", "unused") != "unused":
+        prompt = ("You answer job application questions for one applicant, using ONLY the context below. For each question return the "
+                  "option text exactly as listed (or short text when there are no options). Read polarity carefully: Yes only when the statement "
+                  "is true for the applicant. Return a JSON list of {\"i\": index, \"answer\": \"...\"}.\n\nCONTEXT:\n" + json.dumps(context, indent=1) +
+                  "\n\nQUESTIONS:\n" + "\n".join(f"{i}. {f['label']}\n   options: {o or 'free text'}" for i, (f, o) in enumerate(qs)))
+        try:
+            out = json.loads(re.search(r"\[.*\]", b.chat([{"role": "user", "content": prompt}], max_tokens=2000), re.S).group(0))
+        except Exception as e:
+            log(f"  ! AUTO answers failed: {type(e).__name__}")
+            out = []
+        for a in out:
+            try:
+                f, opts = qs[int(a["i"])]
+            except (KeyError, ValueError, IndexError, TypeError):
+                continue
+            v = str(a.get("answer", "")).strip()
+            if opts:
+                v = next((o for o in opts if o == v), None) or next((o for o in opts if norm(o) == norm(v)), None)
+                if not v:
+                    continue  # not a listed option: left empty
+            if v and put(page, f, v):
+                log(f"  AUTO {f['label'][:80]!r} -> {v!r}")
+    return [f"required and empty: {f['label']}" for f in scan(page) if f["required"] and not f["value"] and f["widget"] not in ("file", "readonly")]
+
+
+def submit(page, job: dict) -> dict:
+    """Click Submit on Review, wait for Workday's confirmation, mark the job applied. Needs allow_real_submissions."""
+    if b.cfg("settings").get("allow_real_submissions") is not True:
+        return {"result": "at Review, not submitted (allow_real_submissions is false)"}
+    page.get_by_role("button", name="Submit", exact=True).first.click()
+    for _ in range(40):
+        page.wait_for_timeout(500)
+        body = page.inner_text("body")
+        if "/jobTasks/completed" in page.url or re.search(r"application submitted|thank you for applying|application received", body, re.I):
+            from applypilot.apply.launcher import mark_job
+            mark_job(job["url"], "applied")
+            log("SUBMITTED")
+            return {"result": "submitted", "confirmation": page.url}
+        if errs := errors(page):
+            return {"result": "submit refused: " + "; ".join(errs)[:200]}
+    return {"result": "submitted, no confirmation seen (check the employer's candidate home)"}
 
 
 # ---- steps ----------------------------------------------------------------------------------
@@ -465,7 +623,7 @@ def my_information(page, fx: dict, company: str = "") -> list[str]:
         if val == "SOURCE":
             ok = any(put(page, f, v) for v in ("Job Board > Indeed", "Indeed", "Job Board", "Online Job Board", "Internet"))
         else:
-            ok = put(page, f, val)
+            ok = put(page, f, val) or put_ai(page, f, [val])
         if not ok and f["required"]:
             bad.append(f"not filled: {f['label']} = {val}")
     return bad
@@ -511,7 +669,8 @@ def fill_entry(page, scope: str, values: list[tuple]) -> list[str]:
                 bad.append(f"{scope}: {f['label']} holds {f['value'][:40]!r}, expected {alts[0]}")
             continue
         # read back after a miss: Enter can select the one match before the option check runs (Thinkbrg field of study)
-        if not any(put(page, f, v) for v in alts) and not any(norm(str(v)) == norm(x["value"]) for v in alts for x in scan(page, scope) if x["label"] == f["label"]):
+        if not any(put(page, f, v) for v in alts) and not any(norm(str(v)) == norm(x["value"]) for v in alts for x in scan(page, scope) if x["label"] == f["label"]) \
+                and not put_ai(page, f, alts):
             bad.append(f"{scope}: not filled {f['label']} = {val}")
     # read every value back once the entry is done: a later click can clear an earlier field (Thinkbrg GPA, 2026-12-02)
     now = {x["label"]: x["value"] for x in scan(page, scope)}
@@ -520,6 +679,7 @@ def fill_entry(page, scope: str, values: list[tuple]) -> list[str]:
         alts = val if isinstance(val, list) else [val]
         if label is None or isinstance(val, (tuple, bool)):
             continue  # dates and tick boxes are checked by their own setters
+        alts = alts + [c for (lab, want, _), c in AI_PICKS.items() if c and lab == label and set(want) == {str(v) for v in alts if isinstance(v, str)}]
         if not any(norm(str(v)) and (norm(str(v)) in norm(now[label]) or norm(now[label]) and norm(now[label]) in norm(str(v))) for v in alts):
             bad.append(f"{scope}: {label} reads {now[label][:40]!r} after filling, expected {alts[0]}")
     return list(dict.fromkeys(bad))
@@ -624,7 +784,10 @@ def screening(page, prof: dict, company: str, today: str) -> list[str]:
                 bad.append(f"date picker, saved answer is text: {f['label']} = {val}")
                 continue
         log(f"  {f['label'][:90]!r} -> {val!r}")
-        if not put(page, f, val):
+        low = re.sub(r"\D", "", val.split("-")[0]) if isinstance(val, str) and answers.rule(f["label"]) == "salary" else ""
+        if low and f["widget"] == "text" and not put(page, f, val):
+            val = low  # a number-only box: "$85,000 - $100,000" becomes 85000100000 (WGU, 2026-12-08); the owner chose the lower figure
+        if not put(page, f, val) and not (isinstance(val, str) and put_ai(page, f, [val])):
             bad.append(f"not filled: {f['label']} = {val}")
     for k, label in p["blocked"]:
         bad.append(f"no saved answer ({k}): {label}")
@@ -675,7 +838,8 @@ def snapshot(page) -> dict:
     return {f["label"]: f["value"] for f in scan(page) if f["widget"] not in ("file",)}
 
 
-from vendor.wa_widgets import US_STATES  # noqa: E402
+US_STATES = dict(zip("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(),
+    "Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|District of Columbia|Florida|Georgia|Hawaii|Idaho|Illinois|Indiana|Iowa|Kansas|Kentucky|Louisiana|Maine|Maryland|Massachusetts|Michigan|Minnesota|Mississippi|Missouri|Montana|Nebraska|Nevada|New Hampshire|New Jersey|New Mexico|New York|North Carolina|North Dakota|Ohio|Oklahoma|Oregon|Pennsylvania|Rhode Island|South Carolina|South Dakota|Tennessee|Texas|Utah|Vermont|Virginia|Washington|West Virginia|Wisconsin|Wyoming".split("|")))
 ABBR = {v: k for k, v in US_STATES.items()}
 ENTERED: list[str] = []  # work and education entries this run filled (employers choose which sections exist)
 
@@ -701,7 +865,7 @@ def review_check(page, resume: Path, typed: dict) -> list[str]:
 
 # ---- run -----------------------------------------------------------------------------------
 
-def run(url: str, create: bool, recheck: bool) -> dict:
+def run(url: str, create: bool, recheck: bool, auto: bool = False, send: bool = False) -> dict:
     job = find_job(url)
     resume = OUT / applicant.resume_filename()
     OUT.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -726,11 +890,13 @@ def run(url: str, create: bool, recheck: bool) -> dict:
         log(f"STEP {st}")
         if st == "sign in":
             why = sign_in(page, fx["email"], create)
-            if why:
+            if why and create and "create" not in why:
+                why = sign_in(page, fx["email"], False)  # the account may exist already: try signing in once
+            if why:  # never wait on a sign-in screen (the owner, 2026-12-08): give up on this job and move on
                 report["pauses"].append(f"sign in: {why}")
-                if not wait_human(page, f"sign-in needs you ({why})", lambda p: step(p) != "sign in"):
-                    report["result"] = "stopped at sign in"
-                    break
+                report["result"] = f"skipped: sign-in failed ({why})"
+                log(f"SKIP sign-in failed: {why}")
+                break
             settle(page, 1500)
             continue
         if st == "job page":
@@ -743,6 +909,8 @@ def run(url: str, create: bool, recheck: bool) -> dict:
             report["review_issues"] = review_check(page, resume, typed)
             page.screenshot(path=str(shot) + "-review.png", full_page=True)
             report["result"] = "at Review, not submitted"
+            if send:
+                report.update(submit(page, job))
             break
         # the progress bar renders before the form: an early scan sees nothing and nothing gets filled (2026-12-02)
         for _ in range(30):
@@ -764,6 +932,15 @@ def run(url: str, create: bool, recheck: bool) -> dict:
         report["steps"].append({"step": st, "issues": bad})
         for x in bad:
             log("  FLAG", x)
+        if bad and auto:
+            still = auto_fill(page, fx["full_name"])
+            report["steps"][-1]["auto"] = still
+            bad = still
+            if bad:  # auto never waits: this job is skipped
+                report["flags"] += [f"{st}: {x}" for x in bad]
+                report["result"] = f"skipped on {st}: " + "; ".join(bad)[:300]
+                log(f"SKIP {st}: " + "; ".join(bad)[:300])
+                break
         if bad:
             report["flags"] += [f"{st}: {x}" for x in bad]
             if not wait_human(page, f"'{st}' needs you: " + "; ".join(bad)[:400] + ". Fix it and click Save and Continue",
@@ -776,6 +953,10 @@ def run(url: str, create: bool, recheck: bool) -> dict:
             report["flags"] += [f"{st}: page error: {e}" for e in errs]
             for e in errs:
                 log("  ERROR", e)
+            if auto:
+                report["result"] = f"skipped on {st}: " + "; ".join(errs)[:300]
+                log(f"SKIP {st}: " + "; ".join(errs)[:300])
+                break
             if not wait_human(page, f"'{st}' shows errors: " + "; ".join(errs)[:400] + ". Fix and click Save and Continue",
                               lambda p, st=st: step(p) != st):
                 report["result"] = f"stopped on {st}"
@@ -801,7 +982,43 @@ def run(url: str, create: bool, recheck: bool) -> dict:
     return report
 
 
+def run_next(argv: list[str]) -> list[dict]:
+    """The next N eligible Workday jobs, newest first: approve each with the standard resume and run it. Failures are skipped."""
+    n = next((int(x) for x in argv if x.isdigit()), 1)
+    skip = [x.lower() for a in argv if a.startswith("skip=") for x in a[5:].split(",")]
+    skip += [x.lower() for x in (b.cfg("settings").get("workday_skip_companies") or [])]
+    done = []
+    for j in autoapply.eligible_jobs():
+        if len(done) >= n:
+            break
+        if (s.ats(b.apply_url(j) or "") or ("",))[0] != "workday" or any(x in (j["company"] or "").lower() for x in skip):
+            continue
+        try:
+            autoapply.approve(j)
+        except b.BridgeError as e:
+            log(f"not approved {j['company']}: {e}")
+            continue
+        log(f"=== {j['company']} | {j['title']} | {j['location']}")
+        try:
+            r = run(j["url"], "create-account" in argv, "recheck" in argv, auto="auto" in argv, send="submit" in argv)
+        except Exception as e:
+            r = {"company": j["company"], "result": f"error: {type(e).__name__} {str(e)[:120]}"}
+            if b.conn().execute("SELECT apply_status FROM jobs WHERE url=?", (j["url"],)).fetchone()[0] is None:
+                from applypilot.apply.launcher import mark_job
+                mark_job(j["url"], "failed", r["result"][:200])  # never offered again
+        done.append(r)
+        if not str(r.get("result", "")).startswith("submitted") and "Review" not in str(r.get("result", "")):
+            from applypilot.apply.launcher import mark_job
+            mark_job(j["url"], "failed", str(r.get("result"))[:200])  # skipped jobs are not offered again
+    for r in done:
+        log(f"DONE {r.get('company')}: {r.get('result')}")
+    return done
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or sys.argv[1] != "fill":
+    if len(sys.argv) >= 2 and sys.argv[1] == "next":
+        run_next(sys.argv[2:])
+    elif len(sys.argv) >= 3 and sys.argv[1] == "fill":
+        run(sys.argv[2], "create-account" in sys.argv, "recheck" in sys.argv, auto="auto" in sys.argv, send="submit" in sys.argv)
+    else:
         sys.exit(__doc__)
-    run(sys.argv[2], "create-account" in sys.argv, "recheck" in sys.argv)

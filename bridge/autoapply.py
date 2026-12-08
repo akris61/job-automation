@@ -189,7 +189,12 @@ def connect(p):
     except Exception:
         prof = Path(b.os.environ["APPLYPILOT_DIR"]).parent / "chrome-apply"
         prof.mkdir(mode=0o700, parents=True, exist_ok=True)
-        subprocess.Popen(["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", f"--user-data-dir={prof}", "--remote-debugging-address=127.0.0.1",
+        import shutil
+        chrome = b.os.environ.get("CHROME_PATH") or next((c for c in ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                  shutil.which("google-chrome"), shutil.which("google-chrome-stable"), shutil.which("chromium")) if c and Path(c).exists()), None)
+        if not chrome:
+            raise b.BridgeError("Chrome not found: install Google Chrome or set CHROME_PATH")
+        subprocess.Popen([chrome, f"--user-data-dir={prof}", "--remote-debugging-address=127.0.0.1",
                           "--remote-debugging-port=9333", "--no-first-run", "--no-default-browser-check", "--window-size=1400,950", "about:blank"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         time.sleep(5)

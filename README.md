@@ -1,163 +1,125 @@
 # Job Automation
 
-A local, human-in-the-loop job application pipeline. It finds entry-level jobs, filters and scores them against your resume, tailors the resume for each job, and puts each one in a queue. **Nothing is submitted or emailed until you approve it.**
+Finds entry-level jobs and fills out the applications in a real Chrome window (Playwright). It can also submit them.
+It works with Greenhouse, Ashby, Lever and Workday. It answers from **your saved answers**. Questions it has no saved answer for go to Gemini, using your saved facts as context.
 
 ```
- Job boards & feeds ──► Filter (free) ──► Score (Gemini) ──► Tailor resume ──► Approval queue
-  (Indeed, LinkedIn,     (title, age,       (100-point         (Resume Matcher,     (you approve or
-   Greenhouse, Lever,     location, grad     match vs. your      one page, facts      reject in n8n)
-   Ashby, new-grad        year, years of     resume)             checked)                  │
-   lists)                 experience)                                                      ▼
-                                                     Recruiter email drafts ◄── Apply (you, or ApplyPilot
-                                                     (Hunter + Exa, Gmail        once you turn it on)
-                                                      drafts only, never sent)
+1. find jobs ─► 2. pick the next eligible one ─► 3. open it in Chrome ─► 4. fill every step ─► 5. Review ─► 6. Submit ─► 7. marked "applied"
+   (job feeds,      (entry level, US, not a         (Playwright drives      (saved answers →       (checks what      (only with    (never sent
+    ATS boards)      duplicate, not applied)         your apply Chrome)      Gemini for the rest)   was entered)      "submit")     twice)
 ```
-
-Everything runs on your own computer. The only required API is Gemini, and its free tier is usually enough. Claude is optional: only ApplyPilot's AI browser agent (workflow C) uses it. The scoring model is `gemini-3.1-flash-lite`, and free filters run before any model call.
-
-Built on [ApplyPilot](https://github.com/ibarrajo/ApplyPilot), [Resume Matcher](https://github.com/srbhr/Resume-Matcher) and [n8n](https://n8n.io).
-
----
 
 ## Requirements
 
-| Tool | Version | Install |
-|---|---|---|
-| macOS or Linux | — | Windows: use WSL2 |
-| git, curl | any | usually preinstalled |
-| [uv](https://docs.astral.sh/uv/) (Python manager) | latest | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
-| [Node.js](https://nodejs.org) | **22** | `nvm install 22` or the nodejs.org installer |
-| Google Chrome | latest | only needed for automated form filling |
-| Gemini API key | free | <https://aistudio.google.com/apikey> |
-| pdflatex *(optional)* | — | only for LaTeX resume templates: `brew install --cask basictex` |
-| Hunter.io / Exa / Gmail *(optional)* | — | only for recruiter outreach drafts |
-| [Claude Code](https://claude.ai/code) CLI *(optional)* | — | only for workflow C (ApplyPilot's AI browser agent fills and submits forms). Not needed for anything else |
+| What | Get it |
+|---|---|
+| macOS or Linux (Windows: WSL) | |
+| git, curl | preinstalled on most systems |
+| [uv](https://docs.astral.sh/uv/) | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
+| Node.js 22 | `nvm install 22` |
+| Google Chrome | <https://google.com/chrome> (or set `CHROME_PATH`) |
+| Gemini API key (free) | <https://aistudio.google.com/apikey> |
 
-You don't need to install Python yourself: uv installs Python 3.12.
-
-## Quick start (about 10 minutes)
+## Setup (once, ~10 min)
 
 ```bash
 git clone https://github.com/akris61/job-automation.git
 cd job-automation
-scripts/setup.sh          # installs everything and asks for your Gemini key
+scripts/setup.sh        # installs everything (Playwright + Chromium too) and asks for your Gemini key
 ```
 
-Then do these four things:
+Then:
 
-**1. Your details.** Setup creates these files from the examples. They are gitignored, so they stay on your machine.
-
-| File | What to put in it |
-|---|---|
-| `config/applicant.yaml` | Answers to common application questions: work authorization, school, graduation, salary, and so on |
-| `config/candidate.yaml` | A short summary of your degree and graduation date, used for scoring |
-| `config/settings.yaml` | Safety switches and job sources. Leave the switches `false` to begin with |
-| `config/categories.yaml` | The job titles you want. Set `enabled: true/false` for each category |
-
-**2. Your resume.** Save it as `resumes/software-engineering/base.pdf`, then run:
-```bash
-ApplyPilot/.venv/bin/python bridge/bridge.py sync-resumes
-```
-
-**3. Your contact profile** (name, email, phone and links, used to fill forms):
-```bash
-APPLYPILOT_DIR=data/applypilot ApplyPilot/.venv/bin/applypilot init
-```
-
-**4. Start it:**
-```bash
-scripts/start.sh      # n8n, Resume Matcher, and the bridge. The first run builds the web app (~3 min)
-scripts/status.sh     # shows each service as up or DOWN
-```
-
-## Set up n8n (one time)
-
-1. Open <http://localhost:5678> and create the local owner account.
-2. **Credentials → Add credential → Header Auth**
-   - Name: `Header Auth account`
-   - Header name: `Authorization`, Value: `Bearer <BRIDGE_TOKEN>`. Copy the token from your `.env`.
-3. Add a second **Header Auth** credential for the "application submitted" webhook:
-   - Name: `Header Auth account 2`
-   - Header name: `X-ApplyPilot-Token`, Value: the `APPLYPILOT_WEBHOOK_TOKEN` from `.env`
-4. **Workflows → Import from file**, then import each file in `workflows/`:
-
-| Workflow | What it does |
-|---|---|
-| `A_intake.json` | Discover, enrich, score and tailor new jobs. Click **Execute** to run it |
-| `B_approval.json` | Shows the queue and a form to approve or reject each job |
-| `C_submit.json` | Submits an approved job with ApplyPilot's AI browser agent, which needs the Claude Code CLI. The bridge refuses while `allow_real_submissions` is false |
-| `D_outreach.json` | *(optional)* Finds recruiters with Hunter and Exa and saves **Gmail drafts**. It never sends |
-
-5. In each imported workflow, open the nodes that show a warning and pick the credential you just made. For D, also add Hunter, Exa and Gmail credentials.
+1. **Add your answers** to `config/applicant.yaml`: work authorization, school, graduation, salary, gender, disability, and so on. The file explains each one.
+2. **Add your resume** as `resumes/software-engineering/base.pdf`, then run:
+   `ApplyPilot/.venv/bin/python bridge/bridge.py sync-resumes`
+3. **Add your contact details** (name, email, phone, links):
+   `APPLYPILOT_DIR=data/applypilot ApplyPilot/.venv/bin/applypilot init`
+4. **Set a password** for the employer accounts that Workday sites make you create. Add it to `.env` as `SITE_LOGIN_PASSWORD=...`
+5. **Turn on submitting** when you're ready: in `config/settings.yaml` set `allow_real_submissions: true`
 
 ## Daily use
 
-1. Run workflow **A**, or run discovery by hand:
-   ```bash
-   scripts/discover.sh
-   ```
-2. Open workflow **B** and read each tailored PDF. **Read every resume before you approve it**: the model sometimes adds phrases you did not write. Approve or reject each one.
-3. Apply to the approved jobs:
-   - **By hand (recommended):** `scripts/apply_next.py` opens the next approved job in your own Chrome with the right resume. A browser extension such as Simplify can fill the form, and you click Submit.
-   - **Automatic Greenhouse forms:** `ApplyPilot/.venv/bin/python bridge/autoapply.py screen` shows which forms your saved answers cover. Then use `fill N` to fill without submitting, or `submit N`. `submit` needs `allow_real_submissions: true`.
-   - **Workday:** `ApplyPilot/.venv/bin/python bridge/workday.py fill <job-url>` fills every step and stops on the Review page. It never clicks Submit.
+Set the environment once per terminal:
 
-## Safety
+```bash
+set -a; . ./.env; set +a; export APPLYPILOT_DIR=$PWD/data/applypilot LLM_MODEL=$GEMINI_MODEL
+PY=ApplyPilot/.venv/bin/python
+```
 
-- `allow_real_submissions` and `allow_email_send` in `config/settings.yaml` start as **false**. Nothing is submitted or sent until you change them.
-- Only jobs you approve in the queue can be submitted. Each job is submitted at most once, and duplicates are blocked.
-- A question with no saved answer is never guessed. That job is skipped and left to you. CAPTCHAs, email codes and account sign-ups are never worked around.
-- Outreach only creates Gmail **drafts**.
-- All services listen on `127.0.0.1` only. Secrets live in `.env` (mode 600, gitignored). On a Mac they can also live in the Keychain under the service `job-automation`.
-- Never run ApplyPilot's own `tailor` stage or `run all` on `data/applypilot`. Never use `apply --dry-run` there either: a dry run marks jobs as applied.
+**1. Find new jobs.** No AI is used for this.
+```bash
+scripts/discover.sh
+```
 
-## Configuration reference
+**2. Greenhouse, Ashby and Lever.** This fills and submits the next 3 jobs your saved answers fully cover:
+```bash
+$PY bridge/autoapply.py submit 3          # add "llm" to let Gemini answer unfamiliar questions
+$PY bridge/autoapply.py fill 3            # same, but stops before Submit
+```
 
-| File | Purpose |
+**3. Workday.** This takes the next job from start to finish, with no pauses:
+```bash
+$PY bridge/workday.py next 1 create-account auto submit
+```
+
+| Option | What it does |
 |---|---|
-| `config/categories.yaml` | Job categories: title keywords and search queries |
-| `config/filters.yaml` | Free filters: age, location, seniority words, years required, regex gates |
-| `config/scoring.yaml` | Score weights and cutoffs |
-| `config/industries.yaml` | Industries to include or exclude |
-| `config/sources.yaml` | Job feeds and ATS boards, and your graduation date for eligibility checks |
-| `config/resumes.yaml` | Which base resume each category uses, plus optional LaTeX templates |
-| `config/settings.yaml` | Model options, page limits and the safety switches |
-| `config/applicant.yaml` | Your answers to application questions |
+| `create-account` | Makes the employer's Workday account (with `SITE_LOGIN_PASSWORD`) if you don't have one |
+| `auto` | Never pauses. Gemini answers questions your saved answers miss and ticks consent boxes. Name and signature fields get your real name. A job that still has an empty required field is **skipped** |
+| `submit` | Clicks Submit on Review, waits for the "Application Submitted" page, and marks the job applied |
+| `skip=a,b` | Never picks these companies. Defense contractors are skipped by default (`workday_skip_companies` in settings.yaml) |
 
-Each file is read on every call, so you don't need to restart after editing.
+Leave out `submit` to stop on the Review page and check it yourself. A Chrome window opens on port 9333 and stays signed in between runs.
+
+**4. One specific Workday job:**
+```bash
+$PY bridge/workday.py fill "<job url>" create-account auto submit
+```
+
+## How answers are chosen
+
+1. **Your saved answers** (`config/applicant.yaml`) are matched to each question by rules in `bridge/answers.py`.
+2. A **dropdown whose options don't match your answer's wording** goes to Gemini with every option. For example, your "Bachelor's Degree" against their "Bachelor Degree", or "Mobile" against "Pers Mobile". Gemini can only pick one of the listed options.
+3. A **question with no saved answer** in `auto` mode goes to Gemini, along with your facts and the `ai_context` lines in applicant.yaml. Again, only listed options are accepted.
+4. **Name and signature fields** ("type your name") always get your real full name.
+5. **Salary boxes that accept only a number** get the lower figure of your range.
+6. **Gender, race, veteran status and disability** come from `demographics` in applicant.yaml. If one is missing there, the form's "decline to answer" option is picked.
+7. **Sign-in never waits.** If creating the account or signing in fails, that job is skipped.
+
+## Results
+
+- `logs/`: one log per run. `STEP`, `AUTO`, `AI pick`, `SKIP` and `SUBMITTED` lines show what happened.
+- `data/applypilot/autoapply/`: screenshots of every step and of the Review page.
+- Each job is marked `applied` or `failed` in the database, so it is never sent twice.
+
+## Safety switches
+
+- Nothing is submitted unless `allow_real_submissions: true` **and** you pass `submit`, or run `autoapply.py submit`.
+- CAPTCHAs and email codes are never worked around. Those jobs are skipped.
+- Secrets stay in `.env`, which is gitignored. Your contact details are never sent to Gemini.
+
+## Optional: n8n dashboard
+
+`scripts/start.sh` starts n8n (<http://localhost:5678>), Resume Matcher (for tailored resumes) and a local bridge API.
+Import `workflows/*.json` into n8n, then add a **Header Auth** credential: `Authorization: Bearer <BRIDGE_TOKEN from .env>`.
+Workflow A finds and scores jobs, B is the approval queue, C submits, and D drafts recruiter emails (it never sends them).
+`scripts/status.sh` shows what's running and `scripts/stop.sh` stops it all.
 
 ## Troubleshooting
 
 | Problem | Fix |
 |---|---|
-| `scripts/status.sh` shows a service DOWN | Read the matching file in `logs/` |
-| n8n fails with a sqlite or `node:sqlite` error | n8n needs Node 22: `nvm install 22`, then run `scripts/start.sh` again |
-| Port 8001 is in use | `RESUME_MATCHER_PORT=8011 scripts/start.sh`, and change `resume_matcher_url` in settings.yaml to match |
-| Gemini error 429 (rate limit) | The bridge waits and retries (15, 30, 60 s). On the free tier, lower `max_scored_per_run` in `filters.yaml` |
-| PDF not generated | The Resume Matcher web app on port 3000 must be running; see `logs/resume-matcher-web.log` |
-| `Missing GEMINI_API_KEY` | Run `scripts/setup.sh` again, or add the key to `.env` |
-
-Stop everything with `scripts/stop.sh`.
+| `Chrome not found` | Install Chrome or set `CHROME_PATH` |
+| Workday job `skipped: sign-in failed` | The site wants an email code or the account is locked. It's skipped automatically; the next job runs |
+| `skipped on Application Questions` | Add the missing fact to `ai_context` or `answers` in applicant.yaml |
+| Gemini error 429 | Free-tier rate limit. The run waits and retries |
+| n8n fails to start | n8n needs Node 22 (`nvm install 22`) |
 
 ## Tests
 
 ```bash
-ApplyPilot/.venv/bin/pytest -q bridge -p no:cacheprovider     # bridge (uses config/applicant.example.yaml)
-cd ApplyPilot && .venv/bin/pytest -q                           # ApplyPilot with this project's patch
+ApplyPilot/.venv/bin/pytest -q bridge -p no:cacheprovider
 ```
 
-## Layout
-
-```
-bridge/        localhost API that n8n calls (Bearer BRIDGE_TOKEN), plus the form fillers
-config/        YAML settings; *.example.yaml are the templates
-patches/       changes to ApplyPilot (webhook, approval gate, neutral scoring), applied by setup.sh
-scripts/       setup, start, stop, status, discover, apply_next
-workflows/     n8n workflows to import
-ApplyPilot/, Resume-Matcher/   cloned by setup.sh at pinned commits (not in this repo)
-data/, logs/, resumes/         your data (gitignored)
-```
-
-## License
-
-`patches/applypilot.patch` modifies ApplyPilot and is under ApplyPilot's AGPL-3.0 license. Resume Matcher is Apache-2.0. Use this tool responsibly, and follow each job site's terms of service.
+Built on [ApplyPilot](https://github.com/ibarrajo/ApplyPilot) (AGPL-3.0; our changes are in `patches/`), [Resume Matcher](https://github.com/srbhr/Resume-Matcher) and [Playwright](https://playwright.dev).
