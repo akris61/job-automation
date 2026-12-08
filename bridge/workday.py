@@ -198,6 +198,11 @@ def sign_in(page, email: str, create: bool) -> str | None:
         if shown(aid(page, "signInSubmitButton")) or shown(aid(page, "createAccountSubmitButton")):
             break
         page.wait_for_timeout(500)
+    if create:  # the Create Account link appears a moment after the email form (NVIDIA, 2026-12-08): wait for it
+        for _ in range(16):
+            if shown(aid(page, "createAccountLink")) or shown(aid(page, "createAccountSubmitButton")):
+                break
+            page.wait_for_timeout(250)
     if create and not shown(aid(page, "createAccountSubmitButton")) and shown(aid(page, "createAccountLink")):
         aid(page, "createAccountLink").first.click()  # the email button can open sign-in, with account creation behind a link
         settle(page, 1200)
@@ -480,7 +485,7 @@ AI_PICKS: dict = {}
 def all_options(page, f: dict) -> list[str]:
     if f["widget"] == "list":
         return list_options(page, f)
-    if f["widget"] == "radio":
+    if f["widget"] in ("radio", "checks"):
         return list(f["options"])
     if f["widget"] == "multi":  # an empty search lists the top level
         inp = box(page, f).locator('[data-automation-id="searchBox"], input').first
@@ -552,15 +557,17 @@ def auto_fill(page, full_name: str) -> list[str]:
         if not f["required"]:
             continue
         try:
-            opts = all_options(page, f) if f["widget"] in ("list", "multi", "radio") else []
+            opts = all_options(page, f) if f["widget"] in ("list", "multi", "radio", "checks") else []
         except Exception:
             opts = []
         qs.append((f, opts))
     if qs and b.os.environ.get("GEMINI_API_KEY", "unused") != "unused":
         prompt = ("You answer job application questions for one applicant, using ONLY the context below. For each question return the "
                   "option text exactly as listed (or short text when there are no options). Read polarity carefully: Yes only when the statement "
-                  "is true for the applicant. Return a JSON list of {\"i\": index, \"answer\": \"...\"}.\n\nCONTEXT:\n" + json.dumps(context, indent=1) +
-                  "\n\nQUESTIONS:\n" + "\n".join(f"{i}. {f['label']}\n   options: {o or 'free text'}" for i, (f, o) in enumerate(qs)))
+                  "is true for the applicant. For a question marked (tick all that apply), answer with a JSON list of every option that is true "
+                  "for the applicant (at least one). Return a JSON list of {\"i\": index, \"answer\": \"...\"}.\n\nCONTEXT:\n" + json.dumps(context, indent=1) +
+                  "\n\nQUESTIONS:\n" + "\n".join(f"{i}. {f['label']}{' (tick all that apply)' if f['widget'] == 'checks' else ''}\n   options: {o or 'free text'}"
+                                                   for i, (f, o) in enumerate(qs)))
         try:
             out = json.loads(re.search(r"\[.*\]", b.chat([{"role": "user", "content": prompt}], max_tokens=2000), re.S).group(0))
         except Exception as e:
@@ -570,6 +577,13 @@ def auto_fill(page, full_name: str) -> list[str]:
             try:
                 f, opts = qs[int(a["i"])]
             except (KeyError, ValueError, IndexError, TypeError):
+                continue
+            if f["widget"] == "checks":  # checkbox list: tick every listed option Gemini picked (BCBST, 2026-12-08)
+                picks = a.get("answer") if isinstance(a.get("answer"), list) else [a.get("answer")]
+                for v in picks:
+                    v = next((o for o in opts if norm(o) == norm(str(v or ""))), None)
+                    if v and put(page, f, v):
+                        log(f"  AUTO ticked {f['label'][:60]!r}: {v!r}")
                 continue
             v = str(a.get("answer", "")).strip()
             if opts:
@@ -906,7 +920,10 @@ def run(url: str, create: bool, recheck: bool, auto: bool = False, send: bool = 
         if st == "sign in":
             why = sign_in(page, fx["email"], create)
             if why and create and "create" not in why:
+                first = why
                 why = sign_in(page, fx["email"], False)  # the account may exist already: try signing in once
+                if why:
+                    why = f"create: {first[:80]} / sign in: {why[:80]}"
             if why:  # never wait on a sign-in screen (the owner, 2026-12-08): give up on this job and move on
                 remember_bad_host(b.apply_url(job), why)
                 report["pauses"].append(f"sign in: {why}")
