@@ -13,7 +13,7 @@ A local, human-in-the-loop job application pipeline. It finds entry-level jobs, 
                                                       drafts only, never sent)
 ```
 
-Everything runs on your own computer. The only paid part is the Gemini API, and the free tier is usually enough. The scoring model is `gemini-3.1-flash-lite`, and free filters run before any model call.
+Everything runs on your own computer. The only required API is Gemini, and its free tier is usually enough. Claude is optional: only ApplyPilot's AI browser agent (workflow C) uses it. The scoring model is `gemini-3.1-flash-lite`, and free filters run before any model call.
 
 Built on [ApplyPilot](https://github.com/ibarrajo/ApplyPilot), [Resume Matcher](https://github.com/srbhr/Resume-Matcher) and [n8n](https://n8n.io).
 
@@ -31,6 +31,7 @@ Built on [ApplyPilot](https://github.com/ibarrajo/ApplyPilot), [Resume Matcher](
 | Gemini API key | free | <https://aistudio.google.com/apikey> |
 | pdflatex *(optional)* | — | only for LaTeX resume templates: `brew install --cask basictex` |
 | Hunter.io / Exa / Gmail *(optional)* | — | only for recruiter outreach drafts |
+| [Claude Code](https://claude.ai/code) CLI *(optional)* | — | only for workflow C (ApplyPilot's AI browser agent fills and submits forms). Not needed for anything else |
 
 You don't need to install Python yourself: uv installs Python 3.12.
 
@@ -84,7 +85,7 @@ scripts/status.sh     # shows each service as up or DOWN
 |---|---|
 | `A_intake.json` | Discover, enrich, score and tailor new jobs. Click **Execute** to run it |
 | `B_approval.json` | Shows the queue and a form to approve or reject each job |
-| `C_submit.json` | Submits an approved job. The bridge refuses while `allow_real_submissions` is false |
+| `C_submit.json` | Submits an approved job with ApplyPilot's AI browser agent, which needs the Claude Code CLI. The bridge refuses while `allow_real_submissions` is false |
 | `D_outreach.json` | *(optional)* Finds recruiters with Hunter and Exa and saves **Gmail drafts**. It never sends |
 
 5. In each imported workflow, open the nodes that show a warning and pick the credential you just made. For D, also add Hunter, Exa and Gmail credentials.
