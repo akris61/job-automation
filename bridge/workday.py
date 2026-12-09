@@ -132,7 +132,7 @@ def step(page) -> str:
 def wait_human(page, why: str, done) -> bool:
     """Leave the window to the owner until done(page) holds. Prints one PAUSE line and the page it is on."""
     log(f"PAUSE: {why}. Waiting in the open Chrome window (up to {PAUSE_LIMIT // 60} min).")
-    page.bring_to_front()
+    b.os.environ.get("APPLY_BACKGROUND") == "1" or page.bring_to_front()
     end = time.time() + PAUSE_LIMIT
     while time.time() < end:
         page.wait_for_timeout(2000)
@@ -967,9 +967,9 @@ def run(url: str, create: bool, recheck: bool, auto: bool = False, send: bool = 
 
     pw = playwright()
     br = autoapply.connect(pw)
-    page = next((pg for pg in br.contexts[0].pages if "myworkdayjobs.com" in pg.url), None) or br.contexts[0].new_page()
+    page = next((pg for pg in br.contexts[0].pages if "myworkdayjobs.com" in pg.url), None) or autoapply.tab(br)
     page.set_default_timeout(10000)
-    page.bring_to_front()
+    b.os.environ.get("APPLY_BACKGROUND") == "1" or page.bring_to_front()
     open_form(page, b.apply_url(job))
     today = date.today().isoformat()
     typed: dict = {}

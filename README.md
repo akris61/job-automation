@@ -54,7 +54,7 @@ scripts/discover.sh
 
 **2. Greenhouse, Ashby and Lever.** This fills and submits the next 3 jobs your saved answers fully cover:
 ```bash
-$PY bridge/autoapply.py submit 3          # add "llm" to let Gemini answer unfamiliar questions
+$PY bridge/autoapply.py submit 3          # Gemini answers unfamiliar questions; add "nollm" to turn that off
 $PY bridge/autoapply.py fill 3            # same, but stops before Submit
 ```
 
@@ -71,6 +71,12 @@ $PY bridge/workday.py next 1 create-account auto submit
 | `skip=a,b` | Never picks these companies. Defense contractors are skipped by default (`workday_skip_companies` in settings.yaml) |
 
 Leave out `submit` to stop on the Review page and check it yourself. A Chrome window opens on port 9333 and stays signed in between runs.
+
+**Run it in the background.** Put `APPLY_BACKGROUND=1` in front of any command. The apply Chrome then stays behind your other windows: it works in one tab and never brings itself to the front. (On a fresh start it also opens off to the side of the screen.) Headless Chrome is not an option, because Workday hides its Apply button from it.
+```bash
+APPLY_BACKGROUND=1 $PY bridge/workday.py next 10 create-account auto submit
+```
+To run Workday and Greenhouse at the same time, give one of them its own Chrome: `CDP_PORT=9334`.
 
 **4. One specific Workday job:**
 ```bash

@@ -179,13 +179,27 @@ def fill(page, plan: dict, resume: Path) -> list[str]:
     return bad + [f"empty: {x}" for x in empty if x]
 
 
+def tab(browser):
+    """A tab to work in. In background mode (APPLY_BACKGROUND=1) reuse one tab: on macOS a new tab brings Chrome to the front."""
+    pages = browser.contexts[0].pages
+    if b.os.environ.get("APPLY_BACKGROUND") == "1" and pages:
+        return pages[0]
+    return browser.contexts[0].new_page()
+
+
+def close_tab(page):
+    if b.os.environ.get("APPLY_BACKGROUND") != "1":
+        page.close()
+
+
 def connect(p):
     """A dedicated, plain Chrome profile. Chrome launched by Playwright itself stalls on these forms (2026-11-30)."""
     port = int(b.os.environ.get("CDP_PORT", 9333))  # a second port = a second Chrome, for runs in parallel
     at = f"http://127.0.0.1:{port}"
     try:
         br = p.chromium.connect_over_cdp(at)
-        br.contexts[0].new_page().close()  # a window the owner closed leaves nothing to open a tab in
+        if not br.contexts[0].pages:  # a window the owner closed leaves nothing to open a tab in
+            br.contexts[0].new_page()
         return br
     except Exception:
         prof = Path(b.os.environ["APPLYPILOT_DIR"]).parent / ("chrome-apply" if port == 9333 else f"chrome-apply-{port}")
@@ -195,7 +209,10 @@ def connect(p):
                   shutil.which("google-chrome"), shutil.which("google-chrome-stable"), shutil.which("chromium")) if c and Path(c).exists()), None)
         if not chrome:
             raise b.BridgeError("Chrome not found: install Google Chrome or set CHROME_PATH")
-        subprocess.Popen([chrome, f"--user-data-dir={prof}", "--remote-debugging-address=127.0.0.1",
+        # APPLY_BACKGROUND=1: a normal Chrome window parked off to the side, never brought to the front (2026-12-09).
+        # (Headless Chrome is not an option: Workday hides its Apply button from it.)
+        hidden = ["--window-position=3000,0"] if b.os.environ.get("APPLY_BACKGROUND") == "1" else []
+        subprocess.Popen([chrome, f"--user-data-dir={prof}", "--remote-debugging-address=127.0.0.1", *hidden,
                           f"--remote-debugging-port={port}", "--no-first-run", "--no-default-browser-check", "--window-size=1400,950", "about:blank"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         time.sleep(5)
@@ -306,7 +323,7 @@ def _apply(job: dict, plan: dict, browser, submit: bool) -> dict:
         if not row or row["status"] != "approved":
             raise b.BridgeError("not approved by the owner")
         b.require_usable(job)
-    page = browser.contexts[0].new_page()
+    page = tab(browser)
     page.set_default_timeout(6000)
     out = {"url": url, "company": job["company"], "title": job["title"]}
     try:
@@ -354,7 +371,7 @@ def _apply(job: dict, plan: dict, browser, submit: bool) -> dict:
     except Exception as e:
         return out | {"result": "error", "why": f"{type(e).__name__}: {str(e)[:120]}"}
     finally:
-        page.close()
+        close_tab(page)
 
 
 def same(j: dict) -> tuple:
@@ -421,7 +438,7 @@ def main(argv):
     from playwright.sync_api import sync_playwright
     pw = sync_playwright().start()
     browser = connect(pw)
-    look = browser.contexts[0].new_page()
+    look = tab(browser)
     look.set_default_timeout(8000)
     sites = next((a[4:].split(",") for a in argv if a.startswith("ats=")), ["greenhouse", "ashby", "lever"])
     skip = next((a[5:].lower().split(",") for a in argv if a.startswith("skip=")), [])
@@ -467,7 +484,7 @@ def main(argv):
             step(j, answers.make_infer(counted, context, j, shared))
             shared_file.write_text(json.dumps(shared))
             shared_file.chmod(0o600)
-    look.close()
+    close_tab(look)
     kinds = b.sources.Counter((s.ats(b.apply_url(j) or "") or ("other",))[0] for j in jobs)
     print("eligible", len(jobs), dict(kinds), "answerable", len(ready))
     why = b.sources.Counter(x.strip()[:60] for v in seen.values() if not v["ok"] for x in v["why"].split(";"))
