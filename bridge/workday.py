@@ -591,7 +591,7 @@ def put_ai(page, f: dict, wanted: list) -> bool:
 # listed option exactly. Name/signature fields get the profile's full name, never a model answer. Consent and
 # e-signature boxes are ticked. Contact details are never sent to the model.
 SIGN = re.compile(r"typ\w* (?:in )?(?:my|your) (?:full |legal )?name|signature|sign (?:your|my) name|^(?:full |legal )?name$", re.I)
-CONSENT_BOX = re.compile(r"consent|electronic signature|i have read|i agree|i acknowledge|i certify|confirm the (?:statement|terms|information)|^\s*(?:i )?agree\W*$", re.I)
+CONSENT_BOX = re.compile(r"consent|electronic signature|i have read|i agree|you agree to|agree to (?:the|our) terms|i acknowledge|i certify|confirm the (?:statement|terms|information)|^\s*(?:i )?agree\W*$", re.I)
 
 
 def auto_fill(page, full_name: str) -> list[str]:
