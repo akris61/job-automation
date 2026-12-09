@@ -377,6 +377,44 @@ def set_multi(page, f: dict, value: str) -> bool:
     return norm(levels[-1])[:12] in norm(got)
 
 
+def source_ai(page, f: dict) -> bool:
+    """'How did you hear about us?' with employer-specific menus (HPE, Motorola, 2026-12-08): walk the menu level by level,
+    Gemini picking the option closest to 'an online job board such as LinkedIn or Indeed' at each level."""
+    if f["widget"] != "multi" or b.os.environ.get("GEMINI_API_KEY", "unused") == "unused":
+        return False
+    w = box(page, f)
+    try:
+        inp = w.locator('[data-automation-id="searchBox"], input').first
+        inp.evaluate("e => { e.scrollIntoView({block: 'center'}); e.focus(); }")
+        inp.fill("")
+        inp.press("Enter")
+        page.wait_for_timeout(1200)
+        for _ in range(3):
+            opts = page.locator('[data-automation-id="promptOption"], [data-automation-id="promptLeafNode"], [data-automation-id="menuItem"]')
+            texts = [re.sub(r"\s+", " ", t).strip() for t in opts.all_inner_texts()]
+            if not texts:
+                break
+            choice = ai_option(f["label"], ["Online job board (LinkedIn, Indeed, Handshake or a company careers site)"], texts)
+            if not choice:
+                choice = next((t for t in texts if re.search(r"linkedin|indeed|job board|internet|online|website|career site", t, re.I)), None)
+            if not choice:
+                break
+            opts.nth(texts.index(choice)).click()
+            page.wait_for_timeout(900)
+            if w.locator('[data-automation-id="selectedItem"]').count():
+                break
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(300)
+        ok = bool(w.locator('[data-automation-id="selectedItem"]').count())
+        if ok:
+            log(f"  AUTO source -> {' | '.join(w.locator('[data-automation-id=selectedItem]').all_inner_texts())!r}")
+        return ok
+    except Exception as e:
+        log(f"  ! source menu: {type(e).__name__}")
+        page.keyboard.press("Escape")
+        return False
+
+
 def set_radio(page, f: dict, value: str) -> bool:
     w = box(page, f)
     want = pick(f["options"], value)
@@ -650,7 +688,8 @@ def my_information(page, fx: dict, company: str = "") -> list[str]:
                 bad.append(f"no saved answer: {f['label']}")
             continue
         if val == "SOURCE":
-            ok = any(put(page, f, v) for v in ("Job Board > Indeed", "Indeed", "Job Board", "Online Job Board", "Internet"))
+            ok = any(put(page, f, v) for v in ("Job Board > Indeed", "Indeed", "Job Board", "Online Job Board", "Internet")) \
+                or source_ai(page, f)
         else:
             ok = put(page, f, val) or put_ai(page, f, [val])
         if not ok and f["required"]:
