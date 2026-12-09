@@ -117,8 +117,13 @@ def step(page) -> str:
         return "sign in"
     el = aid(page, "progressBarActiveStep")
     if shown(el):
-        t = re.sub(r"\s+", " ", el.first.inner_text()).strip()
-        t = re.sub(r"^(?:current step )?\d+ of \d+\s*", "", t, flags=re.I) or t
+        for _ in range(12):  # the step name renders a moment after "current step N of M" (Northeastern, 2026-12-08)
+            raw = re.sub(r"\s+", " ", el.first.inner_text()).strip()
+            t = re.sub(r"^(?:current step )?\d+ of \d+\s*", "", raw, flags=re.I)
+            if t:
+                break
+            page.wait_for_timeout(500)
+        t = t or raw
         # some tenants make sign-in a wizard step ("Create Account/Sign In", Thinkbrg) and its label shows before the form
         return "sign in" if re.search(r"sign.?in|create account", t, re.I) else t
     return "job page"
