@@ -442,6 +442,7 @@ def main(argv):
     look.set_default_timeout(8000)
     sites = next((a[4:].split(",") for a in argv if a.startswith("ats=")), ["greenhouse", "ashby", "lever"])
     skip = next((a[5:].lower().split(",") for a in argv if a.startswith("skip=")), [])
+    skip += [x.lower() for x in (b.cfg("settings").get("workday_skip_companies") or [])]  # the defense skip list applies here too
     only = next((a[5:] for a in argv if a.startswith("only=")), "")
     later = []
 
@@ -474,7 +475,7 @@ def main(argv):
         return seen[j["url"]]
     for j in jobs:
         a = s.ats(b.apply_url(j) or "")
-        if not a or a[0] not in sites or (j["company"] or "").lower() in skip or only.lower() not in (j["company"] or "").lower() or len(results) >= n:
+        if not a or a[0] not in sites or any(x in (j["company"] or "").lower() for x in skip) or only.lower() not in (j["company"] or "").lower() or len(results) >= n:
             continue
         bl = step(j).get("blocked") or []
         if use_llm and 1 <= len(bl) <= 5 and all(k == "unknown" for k, _ in bl):  # up to 5 (2026-12-09; was 2)
