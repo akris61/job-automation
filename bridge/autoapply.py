@@ -211,7 +211,9 @@ def connect(p):
             raise b.BridgeError("Chrome not found: install Google Chrome or set CHROME_PATH")
         # APPLY_BACKGROUND=1: a normal Chrome window parked off to the side, never brought to the front (2026-12-09).
         # (Headless Chrome is not an option: Workday hides its Apply button from it.)
-        hidden = ["--window-position=3000,0"] if b.os.environ.get("APPLY_BACKGROUND") == "1" else []
+        # Chrome throttles hidden or covered windows until their pages stop running (blank Workday pages, 2026-12-09): turn that off.
+        hidden = ["--window-position=3000,0", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+                  "--disable-background-timer-throttling"] if b.os.environ.get("APPLY_BACKGROUND") == "1" else []
         subprocess.Popen([chrome, f"--user-data-dir={prof}", "--remote-debugging-address=127.0.0.1", *hidden,
                           f"--remote-debugging-port={port}", "--no-first-run", "--no-default-browser-check", "--window-size=1400,950", "about:blank"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
