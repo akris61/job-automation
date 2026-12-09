@@ -76,7 +76,9 @@ Leave out `submit` to stop on the Review page and check it yourself. A Chrome wi
 ```bash
 APPLY_BACKGROUND=1 $PY bridge/workday.py next 10 create-account auto submit
 ```
-To run Workday and Greenhouse at the same time, give one of them its own Chrome: `CDP_PORT=9334`.
+To run Workday and Greenhouse at the same time, give one of them its own Chrome: `CDP_PORT=9334`. To run several Workday copies at once, give each its own port and a slice of the jobs: `shard=0/3`, `shard=1/3`, `shard=2/3`.
+
+Some Workday sign-in pages still pull Chrome to the front when they load. On a Mac, also start `python3 scripts/keep_focus.py &`: whenever an apply Chrome takes focus, it hands focus straight back to the app you were using. Your own Chrome is a separate process and is left alone.
 
 **4. One specific Workday job:**
 ```bash
