@@ -15,4 +15,4 @@ allow_real_submissions: false
 allow_email_send: false
 max_pending: 40               # new jobs stop entering the approval queue at this many pending
 # Workday "next" never picks these companies (defense contractors ask clearance questions).
-workday_skip_companies: [rtx, boeing, northrop, caci, lockheed, raytheon, l3harris, general dynamics, bae, leidos, saic, booz, mantech, peraton]
+workday_skip_companies: [rtx, amentum, mitre, parsons, intuitive research, cae, aerovironment, starfish, boeing, northrop, caci, lockheed, raytheon, l3harris, general dynamics, bae, leidos, saic, booz, mantech, peraton]
