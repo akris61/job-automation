@@ -1102,6 +1102,12 @@ def run_next(argv: list[str]) -> list[dict]:
     n = next((int(x) for x in argv if x.isdigit()), 1)
     skip = [x.lower() for a in argv if a.startswith("skip=") for x in a[5:].split(",")]
     skip += [x.lower() for x in (b.cfg("settings").get("workday_skip_companies") or [])]
+    # shard=i/n: run n copies side by side (each with its own CDP_PORT Chrome); copy i takes the employers whose site hashes
+    # to i, so two copies never work on the same employer's site at once (2026-12-09)
+    shard = next(((int(a[6:].split("/")[0]), int(a[6:].split("/")[1])) for a in argv if a.startswith("shard=")), (0, 1))
+    import zlib
+    from urllib.parse import urlparse
+    mine = lambda u: zlib.crc32(urlparse(u).netloc.encode()) % shard[1] == shard[0]
     done = []
     sent = lambda: sum(str(r.get("result", "")).startswith("submitted") or "Review" in str(r.get("result", "")) for r in done)
     for j in autoapply.eligible_jobs():
@@ -1109,7 +1115,7 @@ def run_next(argv: list[str]) -> list[dict]:
             break
         from urllib.parse import urlparse
         if (s.ats(b.apply_url(j) or "") or ("",))[0] != "workday" or any(x in (j["company"] or "").lower() for x in skip) \
-                or urlparse(b.apply_url(j)).netloc in bad_hosts():
+                or urlparse(b.apply_url(j)).netloc in bad_hosts() or not mine(b.apply_url(j)):
             continue
         try:
             autoapply.approve(j)
