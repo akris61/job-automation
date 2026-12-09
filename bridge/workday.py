@@ -380,8 +380,11 @@ def set_multi(page, f: dict, value: str) -> bool:
 def source_ai(page, f: dict) -> bool:
     """'How did you hear about us?' with employer-specific menus (HPE, Motorola, 2026-12-08): walk the menu level by level,
     Gemini picking the option closest to 'an online job board such as LinkedIn or Indeed' at each level."""
-    if f["widget"] != "multi" or b.os.environ.get("GEMINI_API_KEY", "unused") == "unused":
+    if f["widget"] not in ("multi", "list") or b.os.environ.get("GEMINI_API_KEY", "unused") == "unused":
+        log(f"  ! source menu: widget {f['widget']}")
         return False
+    if f["widget"] == "list":
+        return put_ai(page, f, ["Online job board (LinkedIn, Indeed, Handshake or a company careers site)"])
     w = box(page, f)
     try:
         inp = w.locator('[data-automation-id="searchBox"], input').first
@@ -393,11 +396,13 @@ def source_ai(page, f: dict) -> bool:
             opts = page.locator('[data-automation-id="promptOption"], [data-automation-id="promptLeafNode"], [data-automation-id="menuItem"]')
             texts = [re.sub(r"\s+", " ", t).strip() for t in opts.all_inner_texts()]
             if not texts:
+                log("  ! source menu: no options listed")
                 break
-            choice = ai_option(f["label"], ["Online job board (LinkedIn, Indeed, Handshake or a company careers site)"], texts)
+            choice = next((t for t in texts if re.search(r"^(?:linkedin|indeed)\b", t, re.I)), None) \
+                or ai_option(f["label"], ["Online job board (LinkedIn, Indeed, Handshake or a company careers site)"], texts) \
+                or next((t for t in texts if re.search(r"linkedin|indeed|job board|internet|online|website|career site", t, re.I)), None)
             if not choice:
-                choice = next((t for t in texts if re.search(r"linkedin|indeed|job board|internet|online|website|career site", t, re.I)), None)
-            if not choice:
+                log(f"  ! source menu: nothing close in {texts[:12]}")
                 break
             opts.nth(texts.index(choice)).click()
             page.wait_for_timeout(900)
