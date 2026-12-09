@@ -14,6 +14,12 @@ feeds:
   wonofakind: {enabled: true, url: "https://raw.githubusercontent.com/WonOfAKind/New-Grad-And-Internships-2027/main/data/roles.json"}
   speedyapply: {enabled: true, url: "https://raw.githubusercontent.com/speedyapply/2027-SWE-College-Jobs/main/NEW_GRAD_USA.md"}
   earlycareerradar: {enabled: false, url: "https://earlycareerradar.com/new-grad"}
+  # jobright-ai's daily lists link only to jobright.ai: each of the newest rows is matched to the employer's own posting
+  # (public Greenhouse/Ashby/Lever board, or the Workday site already known for that company) and dropped otherwise.
+  # Measured 2026-12-09: software-engineer 76 of the newest 300 matched, engineering 4, sales 2.
+  jobright_swe: {enabled: true, resolve: jobright, newest: 300, url: "https://raw.githubusercontent.com/jobright-ai/2026-Software-Engineer-New-Grad/master/README.md"}
+  jobright_eng: {enabled: true, resolve: jobright, newest: 300, url: "https://raw.githubusercontent.com/jobright-ai/2026-Engineering-New-Grad/master/README.md"}
+  jobright_sales: {enabled: true, resolve: jobright, newest: 300, url: "https://raw.githubusercontent.com/jobright-ai/2026-Sales-New-Grad/master/README.md"}
 # job-forager publishes employer board lists, not jobs: its boards are polled through the employers' own public ATS APIs,
 # a slice per run (least recently polled first). Boards that answer 404 are skipped for 30 days.
 boards:

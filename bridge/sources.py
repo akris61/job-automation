@@ -202,6 +202,95 @@ def parse_jobright(text):
             for m in re.findall(r"^\| \*\*\[?([^\]|*]+).*?\| \*\*\[([^\]]+)\]\((https://jobright\.ai[^)]+)\)\*\* \| ([^|]+) \|", text, re.M)]
 
 
+def parse_jobright_full(text):
+    """jobright-ai README tables: | **[Company](site)** | **[Title](jobright link)** | Location | Work model | Date |.
+    '↳' repeats the company above. Returns rows with the jobright link and the company's site, for resolve_jobright."""
+    out, company, site = [], "", ""
+    year = datetime.now(timezone.utc).year
+    for line in text.splitlines():
+        cells = [x.strip() for x in line.strip().strip("|").split("|")]
+        if len(cells) < 5 or "jobright.ai/jobs/info" not in cells[1]:
+            continue
+        m = re.search(r"\[([^\]]+)\]\(([^)]+)\)", cells[0])
+        if m:
+            company, site = m[1].strip(), m[2].strip()
+        elif cells[0].strip("* ") not in ("↳", ""):
+            company, site = cells[0].strip("* "), ""
+        t = re.search(r"\[([^\]]+)\]\((https://jobright\.ai[^)]+)\)", cells[1])
+        if not t or not company:
+            continue
+        try:
+            posted = datetime.strptime(f"{cells[-1].strip()} {year}", "%b %d %Y").replace(tzinfo=timezone.utc).isoformat()
+        except ValueError:
+            posted = None
+        out.append({**_row("jobright", t[2], t[1], company, cells[2], posted), "site": site})
+    return out
+
+
+def _slugs(company: str, site: str) -> list[str]:
+    host = re.sub(r"^(?:www|careers|jobs)\.", "", re.sub(r"^https?://", "", site or "").split("/")[0].lower())
+    name = re.sub(r"\b(?:inc|llc|ltd|corp|corporation|co|company|group|holdings|technologies|technology)\b\.?", "", company.lower())
+    out = [host.split(".")[0] if host else "", re.sub(r"[^a-z0-9]", "", name), re.sub(r"[^a-z0-9]+", "-", name).strip("-")]
+    return [x for i, x in enumerate(out) if x and x not in out[:i]]
+
+
+def workday_sites(c) -> dict:
+    """company (lower case) -> (host, site) of its Workday career site, from postings already in the database."""
+    out = {}
+    for comp, u in c.execute("SELECT company, COALESCE(application_url, url) FROM jobs WHERE url LIKE '%myworkdayjobs.com%' OR application_url LIKE '%myworkdayjobs.com%'"):
+        m = re.match(r"https://([\w.-]+\.myworkdayjobs\.com)/(?:[a-z]{2}-[A-Z]{2}/)?([\w-]+)", u or "")
+        if m and comp:
+            out.setdefault(comp.lower(), (m[1], m[2]))
+    return out
+
+
+def workday_search(client, host: str, site: str, title: str) -> list[dict]:
+    """Workday career sites' own public search (the JSON the site's search box uses)."""
+    tenant = host.split(".")[0]
+    try:
+        r = fetch(client, f"https://{host}/wday/cxs/{tenant}/{site}/jobs", method="POST",
+                  json={"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": title})
+        posts = r.json().get("jobPostings", []) if r.status_code == 200 else []
+    except (httpx.HTTPError, Unsafe, ValueError):
+        return []
+    return [_row("jobright", f"https://{host}/{site}{p['externalPath']}", p.get("title"), tenant, p.get("locationsText"), None)
+            for p in posts if p.get("externalPath")]
+
+
+def resolve_jobright(client, rows: list[dict], boards: dict | None = None, workday: dict | None = None) -> list[dict]:
+    """jobright links lead to jobright, not the employer. Find each posting on the employer's own public Greenhouse, Ashby or
+    Lever board (guessed from the company's site and name) by matching the title; postings not found there are dropped."""
+    boards = {} if boards is None else boards
+    norm = lambda t: re.sub(r"[^a-z0-9]+", " ", (t or "").lower()).strip()  # noqa: E731
+    out = []
+    for r in rows:
+        ck = r["company"].lower()
+        if ck not in boards:
+            boards[ck] = []
+            for slug in _slugs(r["company"], r.get("site", "")):
+                for kind in ("greenhouse", "ashby", "lever"):
+                    try:
+                        code, jobs = poll_board(client, kind, slug)
+                    except (httpx.HTTPError, Unsafe, ValueError, KeyError, TypeError, AttributeError):
+                        continue
+                    if code == 200 and jobs:
+                        boards[ck] = jobs
+                        break
+                if boards[ck]:
+                    break
+        if not boards[ck] and workday and ck in workday:  # the employer's Workday site, known from earlier postings
+            boards[ck] = workday_search(client, *workday[ck], r["title"])
+        want = norm(r["title"])
+        hit = next((j for j in boards[ck] if norm(j["title"]) == want), None) or \
+            next((j for j in boards[ck] if want and (want in norm(j["title"]) or norm(j["title"]) in want)), None)
+        city = norm((r["location"] or "").split(",")[0])
+        if hit and "myworkdayjobs" in hit["url"] and city and city not in norm(hit["location"]) and city not in norm(hit["url"]):
+            hit = next((j for j in boards[ck] if norm(j["title"]) == want and (city in norm(j["location"]) or city in norm(j["url"]))), None)
+        if hit:
+            out.append(_row("jobright", hit["url"], r["title"], r["company"], r["location"] or hit["location"], r["posted_at"] or hit["posted_at"]))
+    return out
+
+
 def _strip(t):
     import html
     return html.unescape(re.sub(r"<[^>]+>", "", t or "")).strip()
@@ -462,7 +551,10 @@ def collect(c, cfg, client) -> dict:
             elif r.status_code != 200:
                 err = f"HTTP {r.status_code}"
             else:
-                rows = [x for x in PARSERS[name](r.text) if x["url"].startswith("http") and x["title"]]
+                if f.get("resolve") == "jobright":  # newest rows first; each matched to the employer's own posting or dropped
+                    rows = resolve_jobright(client, parse_jobright_full(r.text)[:f.get("newest", 300)], workday=workday_sites(c))
+                else:
+                    rows = [x for x in PARSERS[name](r.text) if x["url"].startswith("http") and x["title"]]
                 c.execute("INSERT OR REPLACE INTO feed_state VALUES (?,?)", (name, r.headers.get("etag")))
         except (httpx.HTTPError, Unsafe, ValueError, KeyError, TypeError, AttributeError) as e:
             err = type(e).__name__
