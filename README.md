@@ -80,6 +80,8 @@ To run Workday and Greenhouse at the same time, give one of them its own Chrome:
 
 Some Workday sign-in pages still pull Chrome to the front when they load. On a Mac, also start `python3 scripts/keep_focus.py &`: whenever an apply Chrome takes focus, it hands focus straight back to the app you were using. Your own Chrome is a separate process and is left alone.
 
+On a Mac, also turn off App Nap for Chrome once: `defaults write com.google.Chrome NSAppSleepDisabled -bool YES` (undo: `defaults delete com.google.Chrome NSAppSleepDisabled`). Without it macOS slows an off-screen Chrome so much that Workable forms take over 40 s to appear (2026-12-09).
+
 **4. One specific Workday job:**
 ```bash
 $PY bridge/workday.py fill "<job url>" create-account auto submit
