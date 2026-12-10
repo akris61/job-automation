@@ -316,13 +316,13 @@ def left(opened: float) -> float:
 def other(page, plan: dict, resume: Path, submit: bool, c, url: str, opened: float) -> dict:
     """Ashby and Lever. Same order as Greenhouse: fill, read back, claim, submit, confirm."""
     put = {"ashby": forms.ashby_fill, "workable": forms.workable_fill}.get(plan["ats"], forms.lever_fill)
-    page.goto(plan["form"], wait_until="domcontentloaded", timeout=15000)
+    page.goto(plan["form"], wait_until="domcontentloaded", timeout=30000)
     for n in ("Accept all", "Accept", "Accept All Cookies"):  # Workable's cookie banner covers the form
         btn = page.get_by_role("button", name=n, exact=True)
         if plan["ats"] == "workable" and btn.count() and btn.first.is_visible():
             btn.first.click()
             break
-    page.locator('[data-field-path="_systemfield_name"], input[name=name], [data-ui="firstname"]').first.wait_for(timeout=10000)
+    page.locator('[data-field-path="_systemfield_name"], input[name=name], input[name="firstname"]').first.wait_for(state="attached", timeout=20000)
     page.wait_for_timeout(1200)
     bad = []
     # the resume first: both sites parse it and write over fields
