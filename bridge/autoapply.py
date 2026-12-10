@@ -267,7 +267,12 @@ def connect(p):
         subprocess.Popen([chrome, f"--user-data-dir={prof}", "--remote-debugging-address=127.0.0.1", *hidden,
                           f"--remote-debugging-port={port}", "--no-first-run", "--no-default-browser-check", "--window-size=1400,950", "about:blank"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        time.sleep(5)
+        for _ in range(30):  # a profile reopened after a crash or kill takes longer than a fresh one
+            time.sleep(1)
+            try:
+                return p.chromium.connect_over_cdp(at)
+            except Exception:
+                continue
         return p.chromium.connect_over_cdp(at)
 
 
