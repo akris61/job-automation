@@ -214,6 +214,9 @@ def fill(page, plan: dict, resume: Path) -> list[str]:
                 page.locator("[class*=select__option]").filter(has_text=re.compile(re.escape("United States" if q == "country" else applicant.get("city_option", "")))).first.click(timeout=8000)
             except Exception as e:
                 bad.append(f"{q} ({type(e).__name__})")
+    for g in page.locator("input[type=checkbox][id^=gdpr_][aria-required=true], input[type=checkbox][id^=gdpr_][required]").all():
+        if g.is_visible() and not g.is_checked():  # required consent to process the survey answers (owner: tick required consents)
+            g.check(force=True)
     bad += fill_leftovers(page)
     empty = page.evaluate("""() => [...document.querySelectorAll('[aria-required=true], [required]')].filter(e => e.offsetParent && e.type !== 'file').filter(e => {
         const c = e.closest('[class*=select__control]');
