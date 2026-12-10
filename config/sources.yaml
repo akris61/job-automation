@@ -25,13 +25,13 @@ feeds:
 boards:
   forager:
     enabled: true
-    per_run: 3000
+    per_run: 6000
     lists:
       greenhouse: "https://raw.githubusercontent.com/nipunsomani/job-forager/master/data/greenhouse_companies.json"
       ashby: "https://raw.githubusercontent.com/nipunsomani/job-forager/master/data/ashby_companies.json"
       lever: "https://raw.githubusercontent.com/nipunsomani/job-forager/master/data/lever_companies.json"
 # JobSpy is ApplyPilot's existing discover stage (settings.yaml > discovery).
-verify_per_run: 400        # link checks per run, newest postings first
+verify_per_run: 1500       # link checks per run, newest postings first
 max_failed_checks: 3       # then a link that keeps erroring is given up
 # Not an employer's own application page.
 aggregators: [linkedin.com, indeed.com, jobright.ai, simplify.jobs, trylitos.com, applyguy.ai, dreamworkhq.com, ziprecruiter.com, glassdoor.com, dice.com, go.vansh.nyc, zapply.jobs, jobs.workable.com, builtin.com, monster.com, appcast.io, recruitics.com]

@@ -505,6 +505,9 @@ def main(argv):
         return out
     client, seen, ready, taken = s.make_client(), {}, [], set()
     jobs = eligible_jobs("nofilter" in argv)
+    if "nofilter" in argv:  # still no senior roles (2026-12-09)
+        senior = re.compile(r"\b(?:senior|sr\.?|staff|principal|lead|manager|director|head|vp|architect|ii|iii|iv|[2-5])\b", re.I)
+        jobs = [j for j in jobs if not senior.search(j["title"] or "")]
     from playwright.sync_api import sync_playwright
     pw = sync_playwright().start()
     browser = connect(pw)
