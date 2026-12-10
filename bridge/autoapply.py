@@ -88,6 +88,48 @@ def challenge(page) -> str | None:
     return None
 
 
+LEFTOVERS = r"""() => {
+  const out = [];
+  for (const fs of document.querySelectorAll('fieldset')) {
+    const boxes = [...fs.querySelectorAll('input[type=checkbox]')];
+    if (!boxes.length || boxes.some(b => b.checked)) continue;
+    const req = fs.querySelector('[aria-required=true], [required]') || /\*/.test((fs.querySelector('legend') || {}).innerText || '');
+    if (!req) continue;
+    const lab = b => ((document.querySelector(`label[for="${b.id}"]`) || {}).innerText || '').replace(/\s+/g, ' ').trim();
+    out.push({q: ((fs.querySelector('legend') || {}).innerText || '').replace(/\s+/g, ' ').replace(/\*$/, '').trim(), ids: boxes.map(b => b.id), opts: boxes.map(lab)});
+  }
+  return out;
+}"""
+CONSENT = re.compile(r"consent|agree|acknowledge|i have read|privacy|personal information|data processing|terms (?:and|&) conditions|policy", re.I)
+
+
+def fill_leftovers(page) -> list[str]:
+    """Required checkbox lists the plan left empty (2026-12-09). A consent box is ticked; any other list goes to Gemini with the
+    owner's saved context and only listed options are ticked. Gemini off or no answer: left empty, and the form is skipped."""
+    bad = []
+    for g in page.evaluate(LEFTOVERS):
+        if len(g["opts"]) == 1 and CONSENT.search(g["q"] + " " + g["opts"][0]):
+            page.locator(f'[id="{g["ids"][0]}"]').check(force=True)
+            continue
+        if b.os.environ.get("GEMINI_API_KEY", "unused") == "unused":
+            continue
+        me = applicant.load()
+        ctx = {"facts": me.get("answers", {}), "employers_on_resume": me.get("resume_employers", []), "rules": me.get("ai_context", [])}
+        msg = ("A job application checkbox question for one applicant. Using ONLY the context, return a JSON list of every option "
+               "that is true for the applicant, copied exactly (at least one). For skills, tick the ones the applicant's background supports.\n"
+               f"CONTEXT: {json.dumps(ctx)}\nQUESTION: {g['q']}\nOPTIONS: {json.dumps(g['opts'])}")
+        try:
+            picks = json.loads(re.search(r"\[.*\]", b.chat([{"role": "user", "content": msg}], max_tokens=300), re.S).group())
+        except Exception:
+            picks = []
+        for v in picks:
+            if v in g["opts"]:
+                page.locator(f'[id="{g["ids"][g["opts"].index(v)]}"]').check(force=True)
+        if not any(page.locator(f'[id="{i}"]').is_checked() for i in g["ids"]):
+            bad.append(f"checkbox list: {g['q'][:60]}")
+    return bad
+
+
 def fill(page, plan: dict, resume: Path) -> list[str]:
     """Fill every planned field and read each one back. Returns what did not stick."""
     bad, began = [], time.time()
@@ -166,9 +208,11 @@ def fill(page, plan: dict, resume: Path) -> list[str]:
                 page.locator("[class*=select__option]").filter(has_text=re.compile(re.escape("United States" if q == "country" else applicant.get("city_option", "")))).first.click(timeout=8000)
             except Exception as e:
                 bad.append(f"{q} ({type(e).__name__})")
+    bad += fill_leftovers(page)
     empty = page.evaluate("""() => [...document.querySelectorAll('[aria-required=true], [required]')].filter(e => e.offsetParent && e.type !== 'file').filter(e => {
         const c = e.closest('[class*=select__control]');
         if (c) return !c.querySelector('[class*=single-value], [class*=multi-value]');
+        if (e.tagName === 'FIELDSET') return !e.querySelector('input:checked');  // a checkbox question: its wrapper has no value
         return ['checkbox','radio'].includes(e.type) ? ![...document.getElementsByName(e.name)].some(x => x.checked) : !e.value;
       }).map(e => e.id || e.name)""")
     if page.evaluate("() => [...document.querySelectorAll('input[type=file]')].filter(e => e.id !== 'resume').some(e => e.files.length)") or page.locator("[aria-label='Cover Letter'] [class*=file], [class*=file-upload]").filter(has_text=re.compile("cover.?letter.*\\.(pdf|docx?)", re.I)).count():
