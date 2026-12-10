@@ -1110,7 +1110,10 @@ def run_next(argv: list[str]) -> list[dict]:
     mine = lambda u: zlib.crc32(urlparse(u).netloc.encode()) % shard[1] == shard[0]
     done = []
     sent = lambda: sum(str(r.get("result", "")).startswith("submitted") or "Review" in str(r.get("result", "")) for r in done)
-    for j in autoapply.eligible_jobs():
+    senior = re.compile(r"\b(?:senior|sr\.?|staff|principal|lead|manager|director|head|vp|architect|ii|iii|iv|[2-5])\b", re.I)
+    for j in autoapply.eligible_jobs("nofilter" in argv):
+        if "nofilter" in argv and senior.search(j["title"] or ""):  # wider filter, still no senior roles (2026-12-09)
+            continue
         if sent() >= n or len(done) >= max(10, 5 * n):  # N = applications completed; skipped jobs do not count
             break
         from urllib.parse import urlparse
