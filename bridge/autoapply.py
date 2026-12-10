@@ -524,7 +524,7 @@ def main(argv):
         if not a or a[0] not in sites or any(x in (j["company"] or "").lower() for x in skip) or only.lower() not in (j["company"] or "").lower() or len(results) >= n:
             continue
         bl = step(j).get("blocked") or []
-        if use_llm and 1 <= len(bl) <= 5 and all(k == "unknown" for k, _ in bl):  # up to 5 (2026-12-09; was 2)
+        if use_llm and 1 <= len(bl) <= 8 and all(k in ("unknown", "no matching option") for k, _ in bl):  # up to 8 (2026-12-09; was 2)
             later.append(j)  # model calls are rate limited: everything that needs none goes first
     for j in later:
         if len(results) < n:

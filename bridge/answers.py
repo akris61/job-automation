@@ -373,7 +373,12 @@ def plan(questions: list[dict], profile: dict, company: str, guess=None, infer=N
         if opts:
             o = choose(k, v, opts)
             if o is None and q.get("required"):
-                out["blocked"].append(("no matching option", label))
+                ans = infer(label, opts) if infer and not out["blocked"] else None  # Gemini picks from the real options (2026-12-09)
+                if ans:
+                    out["answers"][x["name"]] = ans
+                    out.setdefault("inferred", []).append((label, ans))
+                else:
+                    out["blocked"].append(("no matching option", label))
                 continue
             v = o
         elif x.get("type") == "input_text" and k == "salary" and re.search(r"number|numeric|digits", label, re.I):
