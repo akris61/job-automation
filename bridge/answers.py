@@ -67,7 +67,7 @@ RULES = [  # first match wins; narrow before broad
     ("authorized", r"(?:authori[sz]ed|eligible|legally (?:able|permitted)|right) to (?:lawfully )?work|work authori[sz]ation"),
     ("over_18", r"(?:at least|over|older than).{0,12}18|18 years|18 or older|legal age"), ("felony", r"felony|convicted"),
     ("background_check", r"background check|background screening"), ("drug_test", r"drug (?:test|screen)"),
-    ("non_compete", r"non-?compete|non-?solicit|restrictive covenant|restrictive agreement"),
+    ("non_compete", r"non-?compet|non-?solicit|restrictive covenant|restrictive agreement"),
     ("federal_employee", r"(?:employed|work\w*).{0,30}(?:federal|u\.?s\.?) government"),
     ("federal_employee", r"(?:held|hold|had|been in|served in).{0,30}(?:a |any )?government (?:role|position|job|office)|(?:former|current) government (?:employee|official)"),
     ("worked_here", r"(?:previously|ever|formerly|before|current or former).{0,50}(?:work|employ|intern)|(?:worked|employed|interned).{0,40}(?:before|previously|in the past|for any length)|former employee"),
