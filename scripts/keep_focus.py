@@ -15,26 +15,26 @@ def sh(*cmd) -> str:
     return subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
 
 
-def apply_pids() -> set[int]:
-    out = sh("pgrep", "-f", "remote-debugging-port=")
-    return {int(x) for x in out.split()}
+def is_apply(pid: int, seen: dict) -> bool:
+    """An apply Chrome was started with --remote-debugging-port. Checked once per process, the moment it comes to the front."""
+    if pid not in seen:
+        seen[pid] = "remote-debugging-port=" in sh("ps", "-o", "args=", "-p", str(pid))
+    return seen[pid]
 
 
 def main():
-    last, pids, checked = None, set(), 0.0
+    last, seen = None, {}
     while True:
-        if time.time() - checked > 10:
-            pids, checked = apply_pids(), time.time()
         try:
             front = int(sh("osascript", "-e", FRONT) or 0)
         except ValueError:
             front = 0
-        if front and front in pids:
+        if front and is_apply(front, seen):
             if last:
                 sh("osascript", "-e", f'tell application "System Events" to set frontmost of (first process whose unix id is {last}) to true')
         elif front:
             last = front
-        time.sleep(0.4)
+        time.sleep(0.25)
 
 
 if __name__ == "__main__":

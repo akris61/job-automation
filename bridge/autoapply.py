@@ -264,9 +264,12 @@ def connect(p):
         # Chrome throttles hidden or covered windows until their pages stop running (blank Workday pages, 2026-12-09): turn that off.
         hidden = ["--window-position=3000,0", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
                   "--disable-background-timer-throttling"] if b.os.environ.get("APPLY_BACKGROUND") == "1" else []
-        subprocess.Popen([chrome, f"--user-data-dir={prof}", "--remote-debugging-address=127.0.0.1", *hidden,
-                          f"--remote-debugging-port={port}", "--no-first-run", "--no-default-browser-check", "--window-size=1400,950", "about:blank"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        args = [f"--user-data-dir={prof}", "--remote-debugging-address=127.0.0.1", *hidden,
+                f"--remote-debugging-port={port}", "--no-first-run", "--no-default-browser-check", "--window-size=1400,950", "about:blank"]
+        app = chrome.split(".app/")[0] + ".app" if ".app/" in chrome else None
+        # macOS: `open -g -n` starts a new Chrome without activating it, so the owner's window keeps focus (2026-12-09)
+        cmd = ["open", "-g", "-n", "-a", app, "--args", *args] if hidden and app and sys.platform == "darwin" else [chrome, *args]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         for _ in range(30):  # a profile reopened after a crash or kill takes longer than a fresh one
             time.sleep(1)
             try:
@@ -316,13 +319,15 @@ def left(opened: float) -> float:
 def other(page, plan: dict, resume: Path, submit: bool, c, url: str, opened: float) -> dict:
     """Ashby and Lever. Same order as Greenhouse: fill, read back, claim, submit, confirm."""
     put = {"ashby": forms.ashby_fill, "workable": forms.workable_fill}.get(plan["ats"], forms.lever_fill)
-    page.goto(plan["form"], wait_until="domcontentloaded", timeout=30000)
+    if plan["ats"] == "workable":  # its pages take 10-15 s to show the form (2026-12-09): 40 s more than the usual limit
+        opened += 40
+    page.goto(plan["form"], wait_until="commit" if plan["ats"] == "workable" else "domcontentloaded", timeout=30000)
     for n in ("Accept all", "Accept", "Accept All Cookies"):  # Workable's cookie banner covers the form
         btn = page.get_by_role("button", name=n, exact=True)
         if plan["ats"] == "workable" and btn.count() and btn.first.is_visible():
             btn.first.click()
             break
-    page.locator('[data-field-path="_systemfield_name"], input[name=name], input[name="firstname"]').first.wait_for(state="attached", timeout=20000)
+    page.locator('[data-field-path="_systemfield_name"], input[name=name], input[name="firstname"]').first.wait_for(state="attached", timeout=30000)
     page.wait_for_timeout(1200)
     bad = []
     # the resume first: both sites parse it and write over fields
