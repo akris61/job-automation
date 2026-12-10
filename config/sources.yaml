@@ -39,3 +39,9 @@ aggregators: [linkedin.com, indeed.com, jobright.ai, simplify.jobs, trylitos.com
 eligibility:
   graduation: "2027-05"
   max_required_years: 2
+
+# The Workday career sites already in the database, searched with each site's own public search (2026-12-09).
+workday_known:
+  enabled: true
+  days: 7
+  terms: [software engineer, new grad, associate engineer, solutions engineer, data engineer, developer]

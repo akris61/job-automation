@@ -257,6 +257,36 @@ def workday_search(client, host: str, site: str, title: str) -> list[dict]:
             for p in posts if p.get("externalPath")]
 
 
+def workday_recent(client, c, cfg, terms: list[str], days: int = 7) -> list[dict]:
+    """New postings on the Workday sites the database already knows (each site's own public search), for each search term.
+    Skip-listed employers are left out; only postings Workday says are at most `days` old are kept."""
+    skip = [x.lower() for x in cfg("settings").get("workday_skip_companies") or []]
+    sites = {v: k for k, v in workday_sites(c).items() if not any(x in k for x in skip)}
+
+    def one(site_term):
+        (host, site), term = site_term
+        tenant = host.split(".")[0]
+        try:
+            r = fetch(client, f"https://{host}/wday/cxs/{tenant}/{site}/jobs", method="POST",
+                      json={"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": term})
+            posts = r.json().get("jobPostings", []) if r.status_code == 200 else []
+        except (httpx.HTTPError, Unsafe, ValueError):
+            return []
+        out = []
+        for p in posts:
+            m = re.search(r"Posted (Today|Yesterday|(\d+)\+? Days Ago)", p.get("postedOn") or "")
+            age = 0 if m and m[1] == "Today" else 1 if m and m[1] == "Yesterday" else int(m[2]) if m and m[2] else 99
+            if p.get("externalPath") and age <= days:
+                when = (datetime.now(timezone.utc) - timedelta(days=age)).isoformat()
+                out.append(_row("workday_known", f"https://{host}/{site}{p['externalPath']}", p.get("title"), sites[(host, site)].title(),
+                                p.get("locationsText"), when))
+        return out
+    senior = re.compile(r"\b(?:senior|sr\.?|lead|principal|staff|manager|director|head|vp|architect|ii|iii|iv|2|3)\b", re.I)
+    with ThreadPoolExecutor(8) as ex:
+        rows = [x for rows in ex.map(one, [(hs, t) for hs in sites for t in terms]) for x in rows if not senior.search(x["title"])]
+    return list({x["url"]: x for x in rows}.values())
+
+
 def resolve_jobright(client, rows: list[dict], boards: dict | None = None, workday: dict | None = None) -> list[dict]:
     """jobright links lead to jobright, not the employer. Find each posting on the employer's own public Greenhouse, Ashby or
     Lever board (guessed from the company's site and name) by matching the title; postings not found there are dropped."""
@@ -560,6 +590,13 @@ def collect(c, cfg, client) -> dict:
             err = type(e).__name__
         batches[name] = rows
         out[name] = {"listed": len(rows), "error": err}
+    wk = sc.get("workday_known") or {}
+    if wk.get("enabled"):
+        try:
+            batches["workday_known"] = workday_recent(client, c, cfg, wk.get("terms") or ["software engineer"], wk.get("days", 7))
+            out["workday_known"] = {"listed": len(batches["workday_known"]), "error": None}
+        except Exception as e:  # noqa: BLE001
+            batches["workday_known"], out["workday_known"] = [], {"listed": 0, "error": type(e).__name__}
     for name, f in (sc.get("boards") or {}).items():
         if not f.get("enabled"):
             continue
