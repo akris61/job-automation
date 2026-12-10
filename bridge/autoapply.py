@@ -531,6 +531,9 @@ def main(argv):
             j = b.get_job(j["url"])
         if seen[j["url"]].get("inferred"):
             print("  inferred:", seen[j["url"]]["inferred"])
+        nonlocal browser
+        if not browser.is_connected() or not browser.contexts:  # Chrome went away mid-run: reopen it and carry on (2026-12-09)
+            browser = connect(pw)
         r = apply_one(j, seen[j["url"]], browser, argv[0] == "submit")
         print(json.dumps(r), flush=True)
         results.append(r)
