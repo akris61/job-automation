@@ -251,3 +251,8 @@ def test_negated_and_government_lab_wording_goes_to_the_owner(label):
 def test_listed_employer_counts_as_a_resume_employer():
     p = a.plan([q("Have you previously worked for this company?", opts=("Yes", "No"), type_="select")], PROFILE, "Initech Inc")
     assert not p["answers"]
+
+
+def test_require_work_authorization_is_sponsorship():  # Raydar, 2026-12-09: "Yes" was about to be sent
+    assert a.rule("Will you require work authorization of any kind?") == "sponsorship"
+    assert a.rule("Are you legally authorized to work in the United States?") == "authorized"

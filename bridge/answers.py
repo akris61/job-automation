@@ -59,7 +59,7 @@ RULES = [  # first match wins; narrow before broad
     ("preferred_name", r"preferred (?:first )?name|goes by"), ("first_name", r"^(?:legal )?first name"), ("last_name", r"^(?:legal )?(?:last|family) name|surname"),
     ("full_name", r"^(?:full|legal|your)? ?(?:legal )?name\W*$|^full name"), ("email", r"^(?:confirm (?:your )?|your )?e-?mail"), ("phone", r"^(?:mobile |cell )?phone|phone number"),
     ("linkedin", r"linked ?in"), ("github", r"git ?hub"), 
-    ("sponsorship", r"sponsor(?:ship|ed)?\b|\bvisa\b"),
+    ("sponsorship", r"sponsor(?:ship|ed)?\b|\bvisa\b|(?:require|need)\w* .{0,25}work authori[sz]ation"),
     ("clearance_willing", r"(?:willing|able).{0,40}(?:obtain|get).{0,30}clearance"),
     ("clearance_held", r"^active security clearance|(?:current|active) (?:security )?clearance level|level of .{0,30}clearance you currently hold|possess an active security clearance|do you hold a security clearance"),
     ("clearance_held", r"(?:currently|do you|have you).{0,40}(?:hold|have|held|possess).{0,40}clearance"),
