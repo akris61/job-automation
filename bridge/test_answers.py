@@ -256,3 +256,11 @@ def test_listed_employer_counts_as_a_resume_employer():
 def test_require_work_authorization_is_sponsorship():  # Raydar, 2026-12-09: "Yes" was about to be sent
     assert a.rule("Will you require work authorization of any kind?") == "sponsorship"
     assert a.rule("Are you legally authorized to work in the United States?") == "authorized"
+
+
+def test_owner_approved_certifications_and_arbitration():
+    out = a.plan([q("I hereby certify that I have not knowingly withheld any information", opts=["Yes"], name="c"),
+                  q("Applicant Arbitration Agreement Acknowledgement", opts=["I acknowledge"], name="r"),
+                  q("By selecting YES, I consent to receive recruiting SMS messages", opts=["Yes"], name="s"),
+                  q("I hereby authorize ASM to contact, obtain and verify my background", opts=["I agree"], name="b")], PROFILE, "Acme")
+    assert out["answers"] == {"c": "Yes", "r": "I acknowledge"} and len(out["blocked"]) == 2
