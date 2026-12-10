@@ -53,6 +53,64 @@ def ashby_questions(post: dict) -> list[dict]:
     return out
 
 
+def workable_questions(form: list) -> list[dict]:
+    """apply.workable.com/api/v1/jobs/<shortcode>/form, in the Greenhouse shape answers.plan reads (2026-12-09)."""
+    out = []
+    for sec in form or []:
+        for f in sec.get("fields") or []:
+            t, fid = f.get("type"), f.get("id")
+            if t in ("group",) or not fid:
+                continue
+            vals = [{"label": "Yes"}, {"label": "No"}] if t == "boolean" else [{"label": c.get("body") or c.get("name") or str(c.get("id"))} for c in f.get("choices") or []]
+            kind = "input_file" if t == "file" else "select" if vals else "input_text" if t in ("text", "email", "phone", "paragraph", "date", "number") else t
+            name = "resume" if fid == "resume" else fid
+            label = {"firstname": "First name", "lastname": "Last name", "email": "Email", "phone": "Phone", "address": "Address"}.get(fid) or _clean(f.get("label"))
+            out.append({"label": label, "required": bool(f.get("required")), "kind": {"date": "Date", "multiple": "Multi"}.get(t, t),
+                        "fields": [{"name": name, "type": kind, "values": vals, "multi": t == "multiple"}]})
+    return out
+
+
+def workable_fill(page, name: str, value: str, resume) -> bool:
+    if name == "resume":
+        page.locator('[data-ui="resume"] input[type=file], input[type=file][data-ui="resume"]').first.set_input_files(str(resume))
+        page.get_by_text(resume.name).first.wait_for(timeout=10000)
+        return True
+    box = page.locator(f'[data-ui="{name}"]').first
+    if not box.count():
+        box = page.locator(f'[name="{name}"]').first
+    opts = page.locator(f'[data-ui="{name}"] [role=radio], [data-ui="{name}"] [role=checkbox]')
+    if opts.count():  # Workable's own radio buttons: the text is in a span, the input value is true/false
+        hit = [x for x in opts.all() if x.inner_text().strip().lower() == value.strip().lower()]
+        if not hit:
+            return False
+        hit[0].click()
+        return hit[0].get_attribute("aria-checked") == "true"
+    radios = page.locator(f'input[type=radio][name="{name}"], input[type=checkbox][name="{name}"]')
+    if radios.count():
+        want = {"Yes": "YES", "No": "NO"}.get(value, value)
+        for r in radios.all():
+            lab = (r.get_attribute("value") or "") + " " + (page.locator(f'label[for="{r.get_attribute("id")}"]').first.inner_text() if r.get_attribute("id") and page.locator(f'label[for="{r.get_attribute("id")}"]').count() else "")
+            if want.lower() in [x.strip().lower() for x in lab.split()] or lab.strip().lower() == value.lower() or value.lower() in lab.lower():
+                r.check(force=True)
+                break
+        return any(r.is_checked() for r in radios.all())
+    el = box if box.evaluate("e => ['INPUT','TEXTAREA','SELECT'].includes(e.tagName)") else box.locator("input, textarea, select").first
+    if el.evaluate("e => e.tagName") == "SELECT":
+        el.select_option(label=value)
+        return True
+    if el.get_attribute("role") == "combobox" or box.locator("[role=combobox]").count():
+        el = box.locator("[role=combobox]").first if box.locator("[role=combobox]").count() else el
+        el.click()
+        el.press_sequentially(value[:30], delay=15)
+        page.locator("[role=option]").filter(has_text=re.compile(re.escape(value[:30]), re.I)).first.click(timeout=5000)
+        return True
+    if el.get_attribute("type") == "tel":
+        el.fill(_digits(value)[-10:])
+        return _digits(el.input_value()).endswith(_digits(value)[-10:])
+    el.fill(value)
+    return el.input_value().strip() == value.strip() or _digits(el.input_value()) == _digits(value) != ""
+
+
 def ashby_fill(page, name: str, value: str, resume) -> bool:
     box = page.locator(f'[data-field-path="{"_systemfield_resume" if name == "resume" else name}"]').first
     if name == "resume":

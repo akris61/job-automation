@@ -34,10 +34,16 @@ LIMIT = 30  # seconds for one form
 def screen(job: dict, client, guess=None, infer=None, page=None) -> dict:
     """Whether this job's form can be completed from saved answers. No browser."""
     a = s.ats(b.apply_url(job) or "")
-    if a and a[0] in ("ashby", "lever"):
+    if a and a[0] in ("ashby", "lever", "workable"):
         prof = answers.load_profile(Path(b.os.environ["APPLYPILOT_DIR"]))
         try:
-            if a[0] == "lever":
+            if a[0] == "workable":
+                r = s.fetch(client, f"https://apply.workable.com/api/v1/jobs/{a[2]}/form")
+                if r.status_code != 200:
+                    return {"ok": False, "why": f"HTTP {r.status_code}"}
+                qs = forms.workable_questions(r.json())
+                url = f"https://apply.workable.com/{a[1]}/j/{a[2]}/apply/"
+            elif a[0] == "lever":
                 r = s.fetch(client, f"https://jobs.lever.co/{a[1]}/{a[2]}/apply")
                 if r.status_code != 200:
                     return {"ok": False, "why": f"HTTP {r.status_code}"}
@@ -52,7 +58,7 @@ def screen(job: dict, client, guess=None, infer=None, page=None) -> dict:
         except Exception as e:
             return {"ok": False, "why": f"form not readable: {type(e).__name__} {str(e)[:40]}"}
         p = answers.plan(qs, prof, job["company"] or a[1], guess, infer)
-        if any(q["required"] and q["kind"] in ("Date", "Score") and q["fields"][0]["name"] in p["answers"] for q in qs):
+        if any(q["required"] and q["kind"] in ("Date", "Score", "Multi") and q["fields"][0]["name"] in p["answers"] for q in qs):
             p["blocked"].append(("unsupported field", "date, score or multiple choice"))
         return {"ok": not p["blocked"], "why": "; ".join(f"{k}: {l[:70]}" for k, l in p["blocked"]), "ats": a[0], "form": url, "slug": a[1], "id": a[2], **p}
     if a and a[0] == "workday":  # multi-step wizard with an account per employer: bridge/workday.py, one job at a time, stops on Review
@@ -304,9 +310,14 @@ def left(opened: float) -> float:
 
 def other(page, plan: dict, resume: Path, submit: bool, c, url: str, opened: float) -> dict:
     """Ashby and Lever. Same order as Greenhouse: fill, read back, claim, submit, confirm."""
-    put = forms.ashby_fill if plan["ats"] == "ashby" else forms.lever_fill
+    put = {"ashby": forms.ashby_fill, "workable": forms.workable_fill}.get(plan["ats"], forms.lever_fill)
     page.goto(plan["form"], wait_until="domcontentloaded", timeout=15000)
-    page.locator('[data-field-path="_systemfield_name"], input[name=name]').first.wait_for(timeout=10000)
+    for n in ("Accept all", "Accept", "Accept All Cookies"):  # Workable's cookie banner covers the form
+        btn = page.get_by_role("button", name=n, exact=True)
+        if plan["ats"] == "workable" and btn.count() and btn.first.is_visible():
+            btn.first.click()
+            break
+    page.locator('[data-field-path="_systemfield_name"], input[name=name], [data-ui="firstname"]').first.wait_for(timeout=10000)
     page.wait_for_timeout(1200)
     bad = []
     # the resume first: both sites parse it and write over fields
@@ -486,7 +497,7 @@ def main(argv):
     browser = connect(pw)
     look = tab(browser)
     look.set_default_timeout(8000)
-    sites = next((a[4:].split(",") for a in argv if a.startswith("ats=")), ["greenhouse", "ashby", "lever"])
+    sites = next((a[4:].split(",") for a in argv if a.startswith("ats=")), ["greenhouse", "ashby", "lever", "workable"])
     skip = next((a[5:].lower().split(",") for a in argv if a.startswith("skip=")), [])
     skip += [x.lower() for x in (b.cfg("settings").get("workday_skip_companies") or [])]  # the defense skip list applies here too
     only = next((a[5:] for a in argv if a.startswith("only=")), "")
