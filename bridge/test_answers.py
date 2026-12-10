@@ -264,3 +264,9 @@ def test_owner_approved_certifications_and_arbitration():
                   q("By selecting YES, I consent to receive recruiting SMS messages", opts=["Yes"], name="s"),
                   q("I hereby authorize ASM to contact, obtain and verify my background", opts=["I agree"], name="b")], PROFILE, "Acme")
     assert out["answers"] == {"c": "Yes", "r": "I acknowledge"} and len(out["blocked"]) == 2
+
+
+def test_certification_mentioning_employment_is_ticked():
+    l = "By submitting this application, I affirm that all statements are accurate. Any falsification may result in termination if employed."
+    out = a.plan([q(l, opts=["Yes"], name="c"), q("I confirm that I reside in the United States", opts=["I confirm"], name="r")], PROFILE, "Acme")
+    assert out["answers"].get("c") == "Yes" and "r" not in out["answers"] or out["answers"].get("r") == "I confirm"

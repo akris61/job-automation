@@ -11,9 +11,9 @@ import re
 from pathlib import Path
 
 import applicant
-CONSENT = re.compile(r"\b(i (?:hereby )?(?:agree|consent|acknowledge|certify|confirm|understand|accept|attest)|agree to|privacy (?:policy|notice|statement)|terms (?:of|and)|"
+CONSENT = re.compile(r"\b(i (?:hereby )?(?:agree|consent|acknowledge|certify|confirm|understand|accept|attest|affirm)|agree to|privacy (?:policy|notice|statement)|terms (?:of|and)|"
                      r"arbitration|acknowledg\w*|certification|consent)\b", re.I)
-CONSENT_ACT = re.compile(r"agree|acknowledg|consent|certif|accept|confirm|understand|have read|privacy|terms|attest", re.I)
+CONSENT_ACT = re.compile(r"affirm|agree|acknowledg|consent|certif|accept|confirm|understand|have read|privacy|terms|attest", re.I)
 # The owner allowed ticking consents (2026-11-30), later limited to approved ones: privacy notices and "my answers are true". Nothing else.
 APPROVED = re.compile(r"privacy|consent to process|personal (?:data|information)|(?:information|answers|statements|application).{0,60}(?:true|accurate|correct|complete)", re.I)
 NOT_APPROVED = re.compile(r"arbitrat|waiv|record|text messag|\bsms\b|marketing|talent|future (?:job|opportunit|role)|background|disclos|at.will|non.?compete|drug|credit|terms (?:of|and)", re.I)
@@ -21,6 +21,8 @@ NOT_APPROVED = re.compile(r"arbitrat|waiv|record|text messag|\bsms\b|marketing|t
 # acknowledgements (GDPR, terms, confidentiality, AI screening, policy receipt). Still never: texts, marketing, talent pools,
 # follow-up mail, background or credit checks, sharing data with others.
 OWNER_OK = re.compile(r"certif|affirm|withh[eo]ld|arbitrat|acknowledg|terms (?:of|and)|gdpr|confidential|receipt|ai tools|have read|accept", re.I)
+# a certification or agreement that mentions experience or employment is still one, not a claim about a skill
+OWNER_CERT = re.compile(r"\b(?:i (?:hereby )?certify|i affirm|withh[eo]ld|arbitrat|falsification|misrepresent)", re.I)
 STILL_NO = re.compile(r"text messag|\bsms\b|mobile messag|marketing|talent (?:pool|communit|network)|future (?:job|opportunit|role)|follow.?up communic|"
                       r"stay connected|background|drug|credit|non.?compete|disclos|obtain and verif|consumer report", re.I)
 # "Please confirm you have 2+ years" is a claim about the owner, not a consent.
@@ -330,7 +332,7 @@ def plan(questions: list[dict], profile: dict, company: str, guess=None, infer=N
             if q.get("required"):  # the owner said to tick these (2026-11-30); optional ones stay unticked
                 agree = [o for o in opts if re.match(r"\W*(yes|i (?:hereby )?(?:agree|acknowledge|consent|accept|certify|confirm|understand|have read)|agree|acknowledge|accept|confirm|consent)", o, re.I)]
                 pick = opts[0] if len(opts) == 1 else agree[0] if len(agree) == 1 else None
-                if pick and CONSENT_ACT.search(label + " " + pick) and not FACTUAL.search(label) and (APPROVED.search(label) and not NOT_APPROVED.search(label)
+                if pick and CONSENT_ACT.search(label + " " + pick) and (not FACTUAL.search(label) or OWNER_CERT.search(label)) and (APPROVED.search(label) and not NOT_APPROVED.search(label)
                                                                                          or OWNER_OK.search(label + " " + pick) and not STILL_NO.search(label + " " + pick)):
                     out["answers"][x["name"]] = pick
                     out.setdefault("consented", []).append(label[:120])
